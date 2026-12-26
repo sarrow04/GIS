@@ -1,5 +1,7 @@
-# GIS（地図）分析アプリ v13（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v14（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v14: 「人の流れ」「商店街・歩行者道路」を追加。「人口と店」に、種類ごとの率（1万人あたりのコンビニ数など）を追加。
+#        人口・駅の乗降客数・バス停を、ボタンで読み込めるように（data フォルダに置いたファイルも使う）
 #   v13: 「最短ルート」で、「駅1・神社2・ラーメン1」のように種類ごとの数を決められるように
 #   v12: 「最短ルート」で、滞在時間を種類・場所ごとに変えられるように。希望の順番のルートと、最短ルートを比べられるように
 #   v11: 「最短ルート」で、合計の道のりが一番短くなる場所の組み合わせを自動で選べるように。自分で選ぶ一覧は、出発地から近い順に
@@ -58,6 +60,15 @@ GEO_WAIT = 0.5
 # 【道のりの倍率】何の設定か: 「最短ルート」で道路データを使わないとき、直線の長さを何倍して道のりとみなすか
 #   入れ方: 1以上の数字  例: 1.3   空は不可（1.3に戻す）。川や線路が多い地域は 1.5 くらいにする
 ROAD_FACTOR = 1.3
+# 【データを置くフォルダ】何の設定か: 自動で読み込むデータ（人口・駅・バス停）を、先に探すフォルダ。このファイルと同じ場所に作る
+#   入れ方: フォルダの名前  例: 'data'   空のとき: フォルダは見ないで、毎回インターネットから取る
+#   置くファイル: ダウンロードしたzipを、名前を変えずにそのまま（人口 tblT001141….zip、駅 S12-….zip、バス停 P11-….zip）
+DATA_DIR = 'data'
+# 【自動で読み込むデータの場所】何の設定か: ボタンを押したときに取りに行く先。新しい年のデータが出たら、番号を書きかえる
+#   入れ方: URL。{code} は1次メッシュの番号、{pref} は都道府県の番号に、自動で置きかわる   空のとき: そのデータはボタンで読み込めない（ファイルは選べる）
+URL_POP = 'https://www.e-stat.go.jp/gis/statmap-search/data?statsId=T001141&code={code}&downloadType=2'   # 国勢調査 2020年 500mメッシュ 人口と世帯
+URL_STATION = 'https://nlftp.mlit.go.jp/ksj/gml/data/S12/S12-25/S12-25_GML.zip'   # 国土数値情報 駅別乗降客数（2024年度まで）
+URL_BUS = 'https://nlftp.mlit.go.jp/ksj/gml/data/P11/P11-22/P11-22_{pref}_GML.zip'   # 国土数値情報 バス停留所（2022年）
 # ================================================================
 
 BLUE, ORANGE = '#2F6FB5', '#D9822B'
@@ -510,8 +521,8 @@ CAR = {'motorway': 70, 'trunk': 30, 'primary': 25, 'secondary': 25, 'tertiary': 
 NO_ROAD = {'construction', 'proposed', 'platform', 'corridor', 'elevator', 'raceway', 'bus_guideway', 'abandoned', 'razed', 'no'}
 
 
-def read_roads(raw, name):
-    """道路データ（Overpass turbo の GeoJSON か raw data）→ [(タグ, 座標の配列[経度,緯度])]"""
+def read_ways(raw, name, area=False):
+    """道のデータ（Overpass turbo の GeoJSON か raw data）→ [(タグ, 座標の配列[経度,緯度])]。area=True なら商業地の区域も入れる"""
     if name.lower().endswith('.zip'):
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             n = next((n for n in z.namelist() if n.lower().endswith(('.json', '.geojson')) and not n.startswith('__MACOSX')), None)
@@ -531,7 +542,7 @@ def read_roads(raw, name):
         c = g.get('coordinates') or []
         for line in ([c] if g.get('type') == 'LineString' else c if g.get('type') == 'MultiLineString' else c[:1] if g.get('type') == 'Polygon' else []):
             out.append((f.get('properties') or {}, line))
-    out = [(t, np.array([p[:2] for p in c], float)) for t, c in out if t.get('highway') and t['highway'] not in NO_ROAD and len(c) > 1]
+    out = [(t, np.array([p[:2] for p in c], float)) for t, c in out if (t.get('highway') and t['highway'] not in NO_ROAD or area and t.get('landuse') == 'retail') and len(c) > 1]
     if not out:
         raise ValueError('道路が入っていません。店のデータではなく、この画面のリンクから作った道路のデータを選んでください')
     return out
@@ -561,17 +572,18 @@ def way_rule(t, mode, fast):
     return one != '-1', one not in ('yes', '1', 'true'), CAR.get(h, 10)
 
 
-def road_graph(roads, mode, fast=False):
+def road_graph(roads, mode, fast=False, like=False):
     """道路 → つながりの表。重みは、徒歩・自転車は長さ(m)、車は時間(秒)"""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
-    A, B, F1, F2, V = [], [], [], [], []
+    A, B, F1, F2, V, Q = [], [], [], [], [], []
     for t, c in roads:
         k = way_rule(t, mode, fast)
         if k:
             n = len(c) - 1
             A.append(c[:-1]); B.append(c[1:])
             F1.append(np.full(n, k[0])); F2.append(np.full(n, k[1])); V.append(np.full(n, k[2], float))
+            Q.append(np.full(n, .6 if like and (t['highway'] in ('pedestrian', 'living_street') or street_kind(t) != 'ふつうの道') else 1.))   # 優先する道は、4割短いとみなして選ぶ
     if not A:
         raise ValueError(f'{mode}で通れる道がありません')
     a, b, f1, f2, v = np.concatenate(A), np.concatenate(B), np.concatenate(F1), np.concatenate(F2), np.concatenate(V)
@@ -589,6 +601,7 @@ def road_graph(roads, mode, fast=False):
     w = np.maximum(m[at] / k[at], .01)
     if mode == '車':
         w = w / (v[at] / 3.6)
+    w = w * np.concatenate(Q)[at]
     f1, f2 = f1[at], f2[at]
     I, J, W = np.r_[s[f1], e[f2]], np.r_[e[f1], s[f2]], np.r_[w[f1], w[f2]]
     o = np.lexsort((W, J, I))   # 同じ2点を結ぶ道が2本あるときは、短い方だけ残す
@@ -779,7 +792,14 @@ def read_any(raw, name):
     if 'S12_001' in d:   # 国土数値情報の駅別乗降客数は、記号の列名を分かる名前に変え、使わない確認用の列は外す
         year = {f'S12_{9 + 4 * k:03}': f'乗降客数_{2011 + k}' for k in range(30)}
         d = d.rename(columns={'S12_001': '駅名', 'S12_002': '運営会社', 'S12_003': '路線名', **year})
+        d = d.rename(columns={'S12_001g': '駅グループ'})
         d = d[[c for c in d if not str(c).startswith('S12_')]]
+    elif 'P11_001' in d:   # 国土数値情報のバス停。系統の列が何十もあるので、数だけにまとめる
+        old = pd.to_numeric(d['P11_002'], errors='coerce').notna().mean() > .5   # 2010年版は、2列目がバスの区分
+        line = [c for c in d if re.fullmatch('P11_004_\\d+' if old else 'P11_003_\\d+', str(c))]
+        firm = next((c for c in d if str(c).startswith('P11_003_')), 'P11_002') if old else 'P11_002'
+        t = d[line].astype('string').apply(lambda x: x.str.strip()) if line else pd.DataFrame(index=d.index)
+        d = pd.DataFrame({'バス停名': d['P11_001'], '事業者': d[firm], '系統の数': (t.notna() & (t != '') & (t != 'None')).sum(axis=1).astype(int), '緯度': d['緯度'], '経度': d['経度']})
     return d, g if g.geom_type.str.contains('Polygon').any() else None
 
 
@@ -788,7 +808,7 @@ def merge_files(T):
     T = [(re.sub(r'\.[^.]+$', '', n), d.rename(columns=lambda c: str(c).strip()).reset_index(drop=True)) for n, d in T]
     note = '、'.join(f'{n} {len(d):,}件' for n, d in T)
     if len({tuple(d.columns) for _, d in T}) == 1:   # 同じ形（県ごとに分かれた統計など）は、そのまま縦につなぐ
-        out = pd.concat([d.assign(元のファイル=n) for n, d in T], ignore_index=True)
+        out = pd.concat([d if '元のファイル' in d else d.assign(元のファイル=n) for n, d in T], ignore_index=True)
     else:
         P = []
         for n, d in T:
@@ -805,7 +825,7 @@ def merge_files(T):
             if '駅名' in d:
                 title = title.where(title.isna() | title.str.endswith('駅'), title + '駅')
             head = pd.DataFrame({'名前': title.astype(object).where(title.notna(), None), '種類': d[kind].astype(object).where(d[kind].notna(), base) if kind else base, '緯度': la, '経度': lo})
-            P.append(head.join(d.drop(columns=[c for c in {y, x, who, kind, '名前', '種類', '緯度', '経度'} if c in d])).assign(元のファイル=n))
+            P.append(head.join(d.drop(columns=[c for c in {y, x, who, kind, '名前', '種類', '緯度', '経度'} if c in d])).assign(元のファイル=d['元のファイル'] if '元のファイル' in d else n))
         out = pd.concat(P, ignore_index=True)
     if 'OSMの番号' in out:   # 同じ店が両方のファイルに入っていたら、1つにする
         dup = out['OSMの番号'].notna() & out.duplicated('OSMの番号')
@@ -816,11 +836,185 @@ def merge_files(T):
     return out, f'{len(T)}つのファイルを1つの表にまとめました（{note}）。'
 
 
+# ---------- ボタンで読み込むデータ（プリセット） ----------
+PREF_NAME = ['北海道', '青森県', '岩手県', '宮城県', '秋田県', '山形県', '福島県', '茨城県', '栃木県', '群馬県', '埼玉県', '千葉県', '東京都', '神奈川県', '新潟県', '富山県', '石川県', '福井県', '山梨県', '長野県', '岐阜県', '静岡県', '愛知県', '三重県',
+             '滋賀県', '京都府', '大阪府', '兵庫県', '奈良県', '和歌山県', '鳥取県', '島根県', '岡山県', '広島県', '山口県', '徳島県', '香川県', '愛媛県', '高知県', '福岡県', '佐賀県', '長崎県', '熊本県', '大分県', '宮崎県', '鹿児島県', '沖縄県']
+
+
+@st.cache_data(ttl=7 * 24 * 3600, max_entries=20, show_spinner='ダウンロードしています…')
+def fetch(url):
+    """公式サイトから1つだけ取る。同じものは1週間、取り直さない"""
+    q = urllib.request.Request(url, headers={'User-Agent': 'streamlit-gis-app'})
+    with urllib.request.urlopen(q, timeout=90) as f:
+        raw = f.read(200_000_001)
+    if len(raw) > 200_000_000 or raw[:300].lstrip().lower().startswith((b'<!doctype', b'<html')) or not raw:
+        raise ValueError('データではないページが返ってきました')
+    return raw
+
+
+def on_disk(word):
+    """data フォルダの中の、名前に word が入ったファイル"""
+    if not DATA_DIR:
+        return []
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), DATA_DIR)
+    if not os.path.isdir(d):
+        return []
+    return [(n, open(os.path.join(d, n), 'rb').read()) for n in sorted(os.listdir(d)) if word.lower() in n.lower() and n.lower().endswith(('.zip', '.csv', '.txt', '.geojson'))]
+
+
+def fail(e, page, word):
+    st.error(f'自動で読み込めませんでした（{e}）。サイトが混んでいるか、場所が変わったのかもしれません。[公式のページ]({page})からダウンロードして、「ファイルを選ぶ」で使ってください。zipを {DATA_DIR or "data"} フォルダに置くと、次からはそこから読みます（名前に「{word}」が入ったもの）。')
+    st.stop()
+
+
+def one_station(d):
+    """路線ごとに分かれた駅を、1つの駅につき1行にまとめる（乗降客数は合計）"""
+    year = sorted((c for c in d if re.fullmatch(r'乗降客数_\d{4}', str(c)) and pd.to_numeric(d[c], errors='coerce').fillna(0).gt(0).any()), reverse=True)
+    if '駅名' not in d or not year:
+        raise ValueError('駅別乗降客数のデータではありません')
+    v = year[0]
+    d = d.assign(**{v: pd.to_numeric(d[v], errors='coerce').fillna(0)})
+    d['_g'] = d['駅グループ'].astype(str) if '駅グループ' in d else d['駅名'].astype(str) + d['緯度'].round(2).astype(str) + d['経度'].round(2).astype(str)
+    pos = d.groupby('_g', sort=False)[['緯度', '経度']].mean()
+    word = lambda x: '・'.join(dict.fromkeys(x.dropna().astype(str)))
+    txt = d.groupby('_g', sort=False).agg(駅名=('駅名', 'first'), 路線名=('路線名', word), 運営会社=('運営会社', word))
+    # 同じ会社の別の路線の行に、同じ人数が入っていることがあるので、二重に足さない
+    num = d.drop_duplicates(['_g', '運営会社', v]).groupby('_g', sort=False)[v].sum()
+    out = txt.join(num).join(pos).reset_index(drop=True)
+    out.insert(1, '種類', '駅')
+    return out
+
+
+def load_station():
+    if 'pre_eki' not in S:
+        try:
+            f = on_disk('S12') or [('S12.zip', fetch(URL_STATION))]
+            S.pre_eki = one_station(read_any(f[-1][1], f[-1][0])[0])
+        except Exception as e:
+            fail(e, 'https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-S12-2024.html', 'S12')
+    return S.pre_eki
+
+
+def load_bus(pref):
+    code = f'{PREF_NAME.index(pref) + 1:02}'
+    if S.get('pre_bus_id') != code:
+        try:
+            f = [x for x in on_disk('P11') if f'_{code}' in x[0]] or [('P11.zip', fetch(URL_BUS.format(pref=code)))]
+            d = read_any(f[-1][1], f[-1][0])[0]
+            d.insert(1, '種類', 'バス停')
+            S.pre_bus, S.pre_bus_id = d, code
+        except Exception as e:
+            fail(e, 'https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-P11-2022.html', f'P11-22_{code}')
+    return S.pre_bus
+
+
+def in_box(d, pad=.02):
+    """今の表のまわり（約2km外まで）だけにする"""
+    b = S.get('box')
+    return d if b is None else d[d['緯度'].between(b[0] - pad, b[1] + pad) & d['経度'].between(b[2] - pad, b[3] + pad)].reset_index(drop=True)
+
+
+def pop_codes(la, lo):
+    """今の表がかかる、1次メッシュ（約80km四方）の番号"""
+    ok = np.isfinite(la) & np.isfinite(lo)
+    p = .012   # 端のとなりのメッシュも入るように、少し広げる
+    i, j = mesh_index(np.r_[la[ok] - p, la[ok] - p, la[ok] + p, la[ok] + p], np.r_[lo[ok] - p, lo[ok] + p, lo[ok] - p, lo[ok] + p], 4)
+    return sorted(set(index_to_code(i, j, 4)))
+
+
+def load_pop(codes):
+    """今の表のある場所の人口（500mメッシュ）を読む"""
+    f = on_disk('T001141')
+    if f:
+        return read_stats(f)
+    if len(codes) > 9:
+        raise ValueError(f'データの範囲が広すぎます（約80km四方の区画が{len(codes)}個）。9個までにしてください')
+    got, bad = [], []
+    for c in codes:
+        try:
+            got.append((f'{c}.zip' if (raw := fetch(URL_POP.format(code=c)))[:2] == b'PK' else f'{c}.txt', raw))
+        except Exception as e:
+            bad.append((c, e))   # 海だけの区画には、ファイルが無いことがある
+    if not got:
+        raise ValueError(bad[0][1])
+    if bad:
+        st.caption(f'人口のファイルが取れなかった区画: {"、".join(c for c, _ in bad)}（海だけの区画なら、問題ありません）')
+    return read_stats(got)
+
+
+def pop_source(la, lo, key):
+    """人口などのメッシュ統計を用意する → 表・桁数"""
+    if st.checkbox('サンプルの人口を使う（架空）', value=S.name.startswith('サンプル'), key=f'{key}:s'):
+        return sample_stats()
+    if st.radio('人口のデータ', ['自動で読み込む（国勢調査2020年）', 'ファイルを選ぶ'], horizontal=True, key=f'{key}:src').startswith('自動'):
+        codes = pop_codes(la, lo)
+        if not set(codes) <= set(S.get('pre_pop_id') or []):
+            need(st.button('この場所の人口を読み込む', type='primary', key=f'{key}:go'), 'ボタンを押すと、今の表がある場所の人口（500mメッシュ）を、e-Stat から取ってきます')
+            try:
+                S.pre_pop, S.pre_pop_id = load_pop(codes), codes
+            except Exception as e:
+                fail(e, 'https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1', 'T001141')
+            st.rerun()   # 読み込みのボタンを消して、結果を出す
+        st.caption('出典: 国勢調査 2020年（e-Stat）')
+        return S.pre_pop
+    with st.expander('e-Stat からのダウンロード方法（無料）'):
+        st.markdown('''1. [e-Stat の統計データダウンロード](https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1)を開く
+2. 「国勢調査」→ 2020年 →「4次メッシュ（500mメッシュ）」→「人口及び世帯」を選ぶ
+3. 使う都道府県（または1次メッシュ）のファイルをダウンロードする
+4. zipのまま、下で選ぶ。範囲が分かれているときは、いくつでも選べる
+
+「境界データ」は選びません。経済センサスのメッシュ統計（事業所数・従業者数）も使えます。''')
+    fs = st.file_uploader('e-Stat のメッシュ統計（zip・txt・csv、いくつでも）', type=['zip', 'txt', 'csv'], accept_multiple_files=True, key=f'{key}:up')
+    need(fs, 'ファイルを選んでください')
+    k = tuple(f.file_id for f in fs)
+    if S.get('pop_id') != k:
+        try:
+            S.pop_t, S.pop_id = read_stats([(f.name, f.getvalue()) for f in fs]), k
+        except Exception as e:
+            st.error(f'読み込めませんでした: {e}')
+            st.stop()
+    return S.pop_t
+
+
+def preset_box():
+    """最初の画面の「駅・バス停をボタンで読み込む」"""
+    what = st.radio('読み込むもの', ['駅（1日の乗降客数つき）', 'バス停（乗降の人数は無し）'], horizontal=True, key='pre:w')
+    bus = what.startswith('バス')
+    pref = st.selectbox('都道府県', PREF_NAME, index=12, key='pre:p') if bus else None
+    if bus:
+        st.caption('バス停ごとの乗降客数は、全国でそろった公開データが見当たらないため、場所と系統の数だけです。')
+    a, b = st.columns(2)
+    add = 'df' in S and a.button('今の表に足す（今の表のまわりだけ）', key='pre:a')
+    only = b.button('これだけを読む' + ('' if bus else '（全国）'), key='pre:o')
+    if add or only:
+        d, n = (load_bus(pref), 'バス停') if bus else (load_station(), '駅')
+        if add:
+            d = in_box(d)
+            need(len(d), f'今の表のまわりに{n}がありません')
+            try:
+                t, note = merge_files([(S.name, S.df), (n, d)])
+            except ValueError as e:
+                st.error(str(e))
+                st.stop()
+            load(t, f'{S.name} ＋ {n}')
+        else:
+            load(d.copy(), n)
+            note = f'{n}を読み込みました（{len(d):,}件）。'
+        S.poly, S.msg = None, note
+        st.rerun()
+    st.caption('出典: 国土交通省 国土数値情報（駅別乗降客数・バス停留所）を加工して使用。駅は、路線や会社ごとの行を1つにまとめ、人数を合計しています。乗りかえた人は、2回数えられていることがあります。')
+
+
 def second(key, label, sample):
     """2つ目のデータ（施設など）を選ぶ → 表・緯度・経度"""
     use = st.checkbox('サンプルを使う（架空）', key=f'{key}:s', value=S.name.startswith('サンプル'))
+    way = '' if use else st.radio('読み込み方', ['ファイルを選ぶ', '駅を自動で読み込む', 'バス停を自動で読み込む'], horizontal=True, key=f'{key}:src2')
     if use:
         d = sample()
+    elif way.startswith('駅'):
+        d = in_box(load_station())
+    elif way.startswith('バス'):
+        d = in_box(load_bus(st.selectbox('都道府県', PREF_NAME, index=12, key=f'{key}:pref')))
     else:
         up = st.file_uploader(label, type=TYPES, key=f'{key}:up')
         need(up, 'ファイルを選んでください')
@@ -1503,33 +1697,15 @@ def around(i, j, v):
 
 def page_pop(df, la, lo):
     st.caption('今の表の店を数えて、e-Stat のメッシュ統計（人口など）と重ねます。人が多いのに店が少ない場所を探せます。')
-    if st.checkbox('サンプルの人口を使う（架空）', value=S.name.startswith('サンプル'), key='pop:s'):
-        t, level = sample_stats()
-    else:
-        with st.expander('e-Stat からのダウンロード方法（無料）'):
-            st.markdown('''1. [e-Stat の統計データダウンロード](https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1)を開く
-2. 「国勢調査」→ 2020年 →「4次メッシュ（500mメッシュ）」→「人口及び世帯」を選ぶ
-3. 使う都道府県（または1次メッシュ）のファイルをダウンロードする
-4. zipのまま、下で選ぶ。範囲が分かれているときは、いくつでも選べる
-
-「境界データ」は選びません。経済センサスのメッシュ統計（事業所数・従業者数）も使えます。''')
-        fs = st.file_uploader('e-Stat のメッシュ統計（zip・txt・csv、いくつでも）', type=['zip', 'txt', 'csv'], accept_multiple_files=True, key='pop:up')
-        need(fs, 'ファイルを選んでください')
-        k = tuple(f.file_id for f in fs)
-        if S.get('pop_id') != k:
-            try:
-                S.pop_t, S.pop_id = read_stats([(f.name, f.getvalue()) for f in fs]), k
-            except Exception as e:
-                st.error(f'読み込めませんでした: {e}')
-                st.stop()
-        t, level = S.pop_t
+    t, level = pop_source(la, lo, 'pop')
     num = [c for c in t if c != 'メッシュコード' and pt.is_numeric_dtype(t[c])]
     need(num, '数値の列がありません')
     v = pick('重ねる統計', num, ['人口（総数）', '人口(総数)', '人口総数', '総数'], key='pop:v:' + '|'.join(num)[:200])
     kind = next((c for c in ('種類', '業種', '分類') if c in df), None)
     ok = np.isfinite(la) & np.isfinite(lo)
     if kind:
-        use = st.multiselect(f'数える店（{kind}、空なら全部）', values_of(df[kind]), key=f'pop:k{S.get("load_no", 0)}')
+        vals = values_of(df[kind])   # 駅・バス停は店ではないので、初めから外しておく
+        use = st.multiselect(f'数える店（{kind}、空なら全部）', vals, default=[k for k in vals if k not in ('駅', 'バス停')] if {'駅', 'バス停'} & set(vals) else [], key=f'pop:k{S.get("load_no", 0)}')
         if use:
             ok &= df[kind].astype('string').str.strip().isin(use).fillna(False).to_numpy(bool)
     need(ok.any(), '数える店がありません')
@@ -1558,6 +1734,24 @@ def page_pop(df, la, lo):
         V, N = f'周辺9メッシュの{v}', '周辺9メッシュの店の数'
         m[V], m[N] = around(m['_i'], m['_j'], m[v].fillna(0) * inside), around(m['_i'], m['_j'], m['店の数']).astype(int)
     m[f'1店あたりの{v}'] = (m[V] / m[N].where(m[N] > 0)).round(1)
+    # 率: 人口に対する店の数。種類ごとにも出す
+    a, b = st.columns(2)
+    unit = a.selectbox('率の単位', [10000, 1000, 1], format_func=lambda u: {10000: '1万人あたりの店の数', 1000: '1,000人あたりの店の数', 1: '1人あたりの店の数'}[u], key='pop:u')
+    low = b.number_input('人口がこれより少ない所は、率を出さない', 0, 100000, 300, step=100, key='pop:l', help='人が少ない所は、店が1つあるだけで率がとても大きくなり、比べられないためです')
+    uw = {10000: '1万人', 1000: '千人', 1: '1人'}[unit]
+    base9 = m[V].where(m[V] >= max(low, 1))
+    dig = {10000: 2, 1000: 3, 1: 6}[unit]
+    rate = {f'店の率（{uw}あたり）': m[N]}
+    if kind:
+        ks = df[kind].astype('string').str.strip()
+        for k in (use or ks[ok].value_counts().index[:8].tolist()):
+            w = (ok & (ks == k).fillna(False).to_numpy(bool))
+            i2, j2 = mesh_index(la[w], lo[w], level)
+            cnt_k = pd.Series(1, index=pd.MultiIndex.from_arrays([i2, j2])).groupby(level=[0, 1]).sum().to_dict()
+            z = np.array([cnt_k.get(p, 0) for p in zip(m['_i'], m['_j'])], float)
+            rate[f'{k}率（{uw}あたり）'] = around(m['_i'], m['_j'], z) if wide else z
+    for k, z in rate.items():
+        m[k] = (np.asarray(z, float) / base9 * unit).round(dig)
     q = m[inside & have.to_numpy()].reset_index(drop=True)
     need(len(q), '比べられるメッシュがありません。「店のデータがある範囲だけで比べる」を外してみてください')
     tot, cnt = q[v].sum(), int(q['店の数'].sum())
@@ -1566,15 +1760,28 @@ def page_pop(df, la, lo):
         st.caption(f'店{lost:,}件は、統計の無いメッシュ（人が住んでいない場所や、ファイルの範囲外）にあるので、入っていません。')
     cy, cx = index_center(q['_i'], q['_j'], level)
     q['中心の緯度'], q['中心の経度'] = np.round(cy, 6), np.round(cx, 6)
-    val = st.radio('地図に出す値', list(dict.fromkeys([f'1店あたりの{v}', v, V, '店の数', N])), horizontal=True)
+    val = st.radio('地図に出す値', list(dict.fromkeys([f'1店あたりの{v}', *rate, v, V, '店の数', N])), horizontal=True, key='pop:val' + str(list(rate)))
     col, leg = colors_for(q[val])
-    leg = [(c, '店が0' if b == '欠損' else b) for c, b in leg]
+    leg = [(c, ('人口が少ない' if val in rate else '店が0') if b == '欠損' else b) for c, b in leg]
     out = q.drop(columns=['_i', '_j'])
-    lay = [mesh_layer(q['_i'], q['_j'], level, col, tips(out.fillna('-'), [c for c in out if not c.startswith('中心')]))]
+    lay = [mesh_layer(q['_i'], q['_j'], level, col, tips(out.fillna('-'), [c for c in out if not c.startswith('中心') and (c not in rate or c == val)]))]
     if st.checkbox('店の点も重ねる', key='pop:p'):
         lay.append(points(la[ok], lo[ok], [[200, 60, 50]], [str(z) for z in df.loc[ok, pick_name(df)]], 3))
     draw(lay, cy, cx)
     legend(leg, val)
+    # 種類ごとの、範囲全体の率
+    if kind and tot:
+        k0 = ks[ok].value_counts()
+        k0 = k0[[k for k in k0.index if f'{k}率（{uw}あたり）' in rate]]
+        in_q = set(zip(q['_i'], q['_j']))
+        rows = []
+        for k in k0.index:
+            w = (ok & (ks == k).fillna(False).to_numpy(bool))
+            c_ = sum(p in in_q for p in zip(*mesh_index(la[w], lo[w], level)))
+            z = q[f'{k}率（{uw}あたり）']
+            rows.append((k, c_, round(c_ / tot * unit, dig), z.median(), z.max(), f'{(z == 0).sum() / max(z.notna().sum(), 1):.0%}'))
+        st.write('**種類ごとの率**')
+        show(pd.DataFrame(rows, columns=['種類', '店の数', f'全体の率（{uw}あたり）', 'メッシュの真ん中の値', 'メッシュの最大', '率が0のメッシュ']), hide_index=True)
     st.write('**人が多いのに店が少ない場所**')
     st.caption(f'{V}が真ん中より多いメッシュを、店が0の所、1店あたりが多い所の順に並べています。')
     rank = out[out[V] >= out[V].median()].assign(_k=lambda d: d[f'1店あたりの{v}'].fillna(np.inf)).sort_values(['_k', V], ascending=False).drop(columns='_k')
@@ -1591,6 +1798,385 @@ def page_pop(df, la, lo):
 
 def pick_name(df):
     return next((c for c in df if re.search('店名|名前|名$|name|ID', str(c))), df.columns[0])
+
+
+# ---------- 人の流れ ----------
+def spread(sy, sx, amount, cy, cx, pull, walk):
+    """人を、近い所ほど・引きつける力が強い所ほど多く来るように分ける（ハフモデルと同じ考え方）→ (どこから, どこへ, 人数)"""
+    T = tree(cy, cx)
+    q = np.radians(np.c_[sy, sx])
+    hit, far = T.query_radius(q, walk * 4 / R, return_distance=True)
+    d1, i1 = T.query(q, k=1)
+    A, B, W = [], [], []
+    for k, (h, f) in enumerate(zip(hit, far)):
+        if not len(h):
+            h, f = i1[k], d1[k]
+        w = pull[h] * np.exp(-f * R / walk)
+        A.append(np.full(len(h), k)); B.append(h); W.append(amount[k] * w / w.sum())
+    return np.concatenate(A), np.concatenate(B), np.concatenate(W)
+
+
+def read_flow(files):
+    """国土交通省「全国の人流オープンデータ」（1kmメッシュの滞在人口）→ 1メッシュ1行の表・期間"""
+    P = []
+
+    def walk_zip(name, raw):
+        if name.lower().endswith('.zip'):
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                for n in z.namelist():
+                    if n.lower().endswith(('.zip', '.csv')) and not n.startswith('__MACOSX'):
+                        walk_zip(n, z.read(n))
+        elif b'mesh1kmid' in raw[:200]:
+            P.append(pd.read_csv(io.BytesIO(raw), usecols=['mesh1kmid', 'year', 'month', 'dayflag', 'timezone', 'population']))
+    for n, b in files:
+        walk_zip(n, b)
+    if not P:
+        raise ValueError('人流オープンデータの「1kmメッシュ別の滞在人口」（monthly_mdp_mesh1km）が見つかりません')
+    d = pd.concat(P, ignore_index=True)
+    ym = d['year'].astype(int) * 100 + d['month'].astype(int)
+    d['k'] = d['dayflag'].map({0: '休日', 1: '平日', 2: '全日'}).astype(str) + 'の' + d['timezone'].map({0: '昼', 1: '深夜', 2: '1日'}).astype(str)
+    t = d.pivot_table(index='mesh1kmid', columns='k', values='population', aggfunc='mean').round()
+    t = t[[c for c in ('平日の昼', '平日の深夜', '休日の昼', '休日の深夜', '全日の1日') if c in t]].reset_index()
+    t.columns.name = None
+    t.insert(0, 'メッシュコード', t.pop('mesh1kmid').astype('int64').astype(str))
+    f = lambda v: f'{v // 100}年{v % 100}月'
+    return t, f(ym.min()) + ('' if ym.min() == ym.max() else f'〜{f(ym.max())}')
+
+
+def shop_filter(df, ok, label, key, skip=()):
+    """種類でしぼる → 使う行・種類の列"""
+    kind = next((c for c in ('種類', '業種', '分類') if c in df), None)
+    if not kind:
+        return ok, None
+    vals = values_of(df[kind])
+    use = st.multiselect(f'{label}（{kind}、空なら全部）', vals, default=[v for v in vals if v not in skip] if any(v in skip for v in vals) else [], key=f'{key}{S.get("load_no", 0)}')
+    return (ok & df[kind].astype('string').str.strip().isin(use).fillna(False).to_numpy(bool) if use else ok), kind
+
+
+def page_flow(df, la, lo):
+    ok = np.isfinite(la) & np.isfinite(lo)
+    how = st.radio('調べ方', ['駅と人口から見積もる（500m）', '実測の滞在人口を見る（1km）'], horizontal=True, key='fl:h')
+    shop, _ = shop_filter(df, ok, '数える店', 'fl:k', ('駅', 'バス停'))
+    if how.startswith('実測'):
+        with st.expander('データのダウンロード方法（無料・登録が必要）', expanded='fl_t' not in S):
+            st.markdown('''1. [全国の人流オープンデータ](https://www.geospatial.jp/ckan/dataset/mlit-1km-fromto)（国土交通省）を開き、無料のユーザー登録をしてログインする
+2. 使う都道府県の「monthly_mdp_mesh1km」をダウンロードする
+3. zipのまま、下で選ぶ。月ごとのファイルが入っていれば、平均します
+
+携帯電話の位置情報から出した、実際に人がいた数です。期間は2019年1月〜2021年12月で、2020年からは新型コロナの影響が入っています。''')
+        fs = st.file_uploader('人流オープンデータ（zip・csv、いくつでも）', type=['zip', 'csv'], accept_multiple_files=True, key='fl:up')
+        need(fs, 'ファイルを選んでください')
+        k = tuple(f.file_id for f in fs)
+        if S.get('fl_id') != k:
+            with st.spinner('読み込んでいます…'):
+                try:
+                    S.fl_t, S.fl_id = read_flow([(f.name, f.getvalue()) for f in fs]), k
+                except Exception as e:
+                    st.error(f'読み込めませんでした: {e}')
+                    st.stop()
+        t, when = S.fl_t
+        t = t.copy()
+        i, j = code_to_index(t['メッシュコード'].tolist(), 8)
+        cy, cx = index_center(i, j, 8)
+        near = (cy > np.nanmin(la) - .02) & (cy < np.nanmax(la) + .02) & (cx > np.nanmin(lo) - .02) & (cx < np.nanmax(lo) + .02)
+        need(near.any(), '今の表の場所に、人流のデータがありません。都道府県を確かめてください')
+        t, i, j, cy, cx = t[near].reset_index(drop=True), i[near], j[near], cy[near], cx[near]
+        if {'平日の昼', '平日の深夜'} <= set(t):
+            t['昼と夜の比（平日）'] = (t['平日の昼'] / t['平日の深夜']).round(2)
+        if {'平日の昼', '休日の昼'} <= set(t):
+            t['休日と平日の比（昼）'] = (t['休日の昼'] / t['平日の昼']).round(2)
+        si, sj = mesh_index(la[shop], lo[shop], 8)
+        n = pd.Series(1, index=pd.MultiIndex.from_arrays([si, sj])).groupby(level=[0, 1]).sum().to_dict()
+        t['店の数'] = [n.get(p, 0) for p in zip(i, j)]
+        main = next((c for c in ('平日の昼', '休日の昼', '全日の1日') if c in t), t.columns[1])
+        t[f'1店あたりの人（{main}）'] = (t[main] / t['店の数'].where(t['店の数'] > 0)).round()
+        st.caption(f'期間: {when}（1日あたりの平均）　出典: 全国の人流オープンデータ（国土交通省）を加工')
+        val = st.radio('地図に出す値', list(t.columns[1:]), horizontal=True, key='fl:v1')
+        col, leg = colors_for(t[val])
+        draw([mesh_layer(i, j, 8, col, tips(t.fillna('-'), list(t.columns)))], cy, cx)
+        legend(leg, val)
+        st.caption('昼と夜の比が1より大きい所は、昼に人が集まる街（オフィス・商業）。1より小さい所は、住宅地です。')
+        show(t.sort_values(val, ascending=False), hide_index=True)
+        download(t, 'people_1km.csv')
+        ai, aj = mesh_index(np.where(ok, la, 0), np.where(ok, lo, 100), 8)
+        g = pd.DataFrame({'_i': ai, '_j': aj}).merge(t.assign(_i=i, _j=j), on=['_i', '_j'], how='left')
+        new = g[[c for c in t if 'の昼' in c or 'の深夜' in c or c.startswith('昼と')]].add_prefix('人流_').where(pd.Series(ok), None)
+        add_cols(df, new.set_axis(df.index), '人の流れ')
+        return
+    st.caption('駅を使う人と、住んでいる人が、近い所ほど多く歩いて行くと考えて、500mごとの1日の人の数を見積もります。')
+    t, level = pop_source(la, lo, 'fl')
+    num = [c for c in t if c != 'メッシュコード' and pt.is_numeric_dtype(t[c])]
+    need(num, '数値の列がありません')
+    v = pick('人口の列', num, ['人口（総数）', '人口(総数)', '人口総数', '総数'], key='fl:p:' + '|'.join(num)[:200])
+    # 駅
+    kc = next((c for c in ('種類', '業種', '分類') if c in df), None)
+    rider = [c for c in df if '乗降客数' in str(c) and pt.is_numeric_dtype(df[c])]
+    here = kc and rider and (df[kc].astype('string') == '駅').any()
+    ways = (['今の表の駅'] if here else []) + (['サンプルの駅（架空）'] if S.name.startswith('サンプル') else []) + ['自動で読み込む', 'ファイルを選ぶ']
+    way = st.radio('駅のデータ', ways, horizontal=True, key=f'fl:st{len(ways)}')
+    if way.startswith('今'):
+        w = ok & (df[kc].astype('string') == '駅').fillna(False).to_numpy(bool)
+        e = df[w].reset_index(drop=True)
+        ey, ex = la[w], lo[w]
+    else:
+        if way.startswith('サンプル'):
+            e = sample_second()
+        elif way.startswith('自動'):
+            e = in_box(load_station(), .03)
+        else:
+            up = st.file_uploader('駅のデータ（駅別乗降客数）', type=TYPES, key='fl:eki')
+            need(up, 'ファイルを選んでください')
+            try:
+                e = read_any(up.getvalue(), up.name)[0]
+                e = one_station(e) if '駅名' in e and any(re.fullmatch(r'乗降客数_\d{4}', str(c)) for c in e) else e
+            except Exception as x:
+                st.error(f'読み込めませんでした: {x}')
+                st.stop()
+        y0, x0 = guess(e, ['緯度', 'latitude', 'lat', 'y'], 20, 47), guess(e, ['経度', 'longitude', 'lon', 'lng', 'x'], 120, 155)
+        need(y0 and x0, '駅のデータに、緯度・経度の列がありません')
+        ey, ex = to_deg(e[y0]).to_numpy(float), to_deg(e[x0]).to_numpy(float)
+    rc = [c for c in e if pt.is_numeric_dtype(e[c]) and '乗降' in str(c)] or [c for c in e if pt.is_numeric_dtype(e[c]) and c not in ('緯度', '経度')]
+    need(rc, '乗降客数の列がありません')
+    rv = pick('乗降客数の列', rc[::-1] if way.startswith('ファイル') else rc, key='fl:r:' + '|'.join(map(str, rc))[:200])
+    a, b, c = st.columns(3)
+    walk = a.select_slider('歩いて行く距離の目安', [200, 300, 400, 500, 700, 1000], 400, format_func=lambda x: f'{x}m', key='fl:w', help='この距離だけ離れるごとに、行く人が約3分の1に減ると考えます')
+    out_p = b.number_input('住んでいる人のうち、1日に外に出る割合（%）', 0, 100, 80, step=5, key='fl:o', help='仮の値です。調査の値があれば、変えてください')
+    draw_in = c.checkbox('店が多い所ほど、人が集まると考える', value=True, key='fl:a')
+    ci, cj = code_to_index(t['メッシュコード'].tolist(), level)
+    cy, cx = index_center(ci, cj, level)
+    pop = pd.to_numeric(t[v], errors='coerce').fillna(0).to_numpy(float)
+    b0, b1, b2, b3 = np.nanmin(la[ok]), np.nanmax(la[ok]), np.nanmin(lo[ok]), np.nanmax(lo[ok])
+    p = .02
+    w = (ci >= 0) & (cy > b0 - p) & (cy < b1 + p) & (cx > b2 - p) & (cx < b3 + p)
+    need(w.any(), '今の表の場所に、人口のデータがありません')
+    e_ok = np.isfinite(ey) & np.isfinite(ex) & (ey > b0 - p) & (ey < b1 + p) & (ex > b2 - p) & (ex < b3 + p)
+    # 人が住んでいないメッシュ（駅前のオフィス街など）も、行き先に入れる
+    si, sj = mesh_index(la[shop], lo[shop], level)
+    ei, ej = mesh_index(ey[e_ok], ex[e_ok], level)
+    base = {k: q for k, q in zip(zip(ci[w], cj[w]), pop[w])}
+    for k in list(zip(si, sj)) + list(zip(ei, ej)):
+        base.setdefault(k, 0.)
+    I, J = np.array(list(base)).T
+    P = np.array(list(base.values()))
+    y, x = index_center(I, J, level)
+    n = pd.Series(1, index=pd.MultiIndex.from_arrays([si, sj])).groupby(level=[0, 1]).sum().to_dict() if len(si) else {}
+    N = np.array([n.get(k, 0) for k in base])
+    pull = 1. + (N if draw_in else 0)
+    ride = pd.to_numeric(e[rv], errors='coerce').fillna(0).to_numpy(float)[e_ok] / 2   # 乗った人と降りた人の合計なので、半分が人数の目安
+    home = np.zeros(len(I))
+    u = P > 0
+    if u.any():
+        _, B, W = spread(y[u], x[u], P[u] * out_p / 100, y, x, pull, walk)
+        np.add.at(home, B, W)
+    rail = np.zeros(len(I))
+    lines = None
+    if len(ride) and ride.sum():
+        A_, B, W = spread(ey[e_ok], ex[e_ok], ride, y, x, pull, walk)
+        np.add.at(rail, B, W)
+        lines = pd.DataFrame({'a': A_, 'b': B, 'w': W}).nlargest(150, 'w')
+    else:
+        st.warning('この範囲に、乗降客数の入った駅がありません。住んでいる人だけで計算します。')
+    m = pd.DataFrame({'メッシュコード': index_to_code(I, J, level), '人の流れ（見積もり）': (home + rail).round().astype(int), 'うち駅から': rail.round().astype(int), 'うち住んでいる人': home.round().astype(int), v: P.astype(int), '店の数': N})
+    m['1店あたりの人の流れ'] = (m['人の流れ（見積もり）'] / m['店の数'].where(m['店の数'] > 0)).round()
+    q = (y > b0 - .003) & (y < b1 + .003) & (x > b2 - .003) & (x < b3 + .003)   # 外側のメッシュは計算にだけ使う
+    e_in = (ey[e_ok] > b0 - .003) & (ey[e_ok] < b1 + .003) & (ex[e_ok] > b2 - .003) & (ex[e_ok] < b3 + .003)
+    metrics([('範囲の中の駅', f'{int(e_in.sum()):,}'), ('駅を使う人（1日）', f'{ride[e_in].sum():,.0f}'), ('外に出る住民（1日）', f'{(P[q] * out_p / 100).sum():,.0f}')])
+    f = m[q].reset_index(drop=True)
+    val = st.radio('地図に出す値', ['人の流れ（見積もり）', 'うち駅から', 'うち住んでいる人', '1店あたりの人の流れ'], horizontal=True, key='fl:v2')
+    col, leg = colors_for(f[val])
+    leg = [(c, '店が0' if k == '欠損' else k) for c, k in leg]
+    lay = [mesh_layer(I[q], J[q], level, col, tips(f.fillna('-'), list(f.columns)))]
+    if lines is not None:
+        if st.checkbox('駅からの流れを線で出す', value=True, key='fl:l'):
+            L = pd.DataFrame({'s': np.c_[ex[e_ok], ey[e_ok]][lines['a']].round(6).tolist(), 'e': np.c_[x, y][lines['b']].round(6).tolist(), 'w': 1 + 9 * np.sqrt(lines['w'].to_numpy() / lines['w'].max())})
+            lay.append(pdk.Layer('LineLayer', L, get_source_position='s', get_target_position='e', get_width='w', get_color=[217, 130, 43], opacity=.6))
+        nm = pick_name(e)
+        lay.append(points(ey[e_ok], ex[e_ok], [[200, 60, 50]], [f'{k}: {r_ * 2:,.0f}人（乗降）' for k, r_ in zip(e.loc[e_ok, nm], ride)], 6))
+    draw(lay, y[q], x[q])
+    legend(leg + ([([200, 60, 50], '駅'), ([217, 130, 43], '駅からの流れ（太いほど多い、上位150本）')] if lines is not None else []), val)
+    st.write('**人の流れが多いのに、店が少ない場所**')
+    top = f[f['人の流れ（見積もり）'] >= f['人の流れ（見積もり）'].median()].assign(_k=lambda d: d['1店あたりの人の流れ'].fillna(np.inf)).sort_values(['_k', '人の流れ（見積もり）'], ascending=False).drop(columns='_k')
+    show(top.head(100), hide_index=True)
+    st.caption('**これは見積もりで、実際に数えた人数ではありません。** 場所どうしの多い・少ないを比べるために使ってください。車・バス・自転車で来る人、乗りかえだけの人、時間帯は分けていません。実際の人数は「実測の滞在人口」で確かめられます。')
+    download(f, 'flow_estimate.csv')
+    ai, aj = mesh_index(np.where(ok, la, 0), np.where(ok, lo, 100), level)
+    g = pd.DataFrame({'_i': ai, '_j': aj}).merge(m[['人の流れ（見積もり）', 'うち駅から']].assign(_i=I, _j=J), on=['_i', '_j'], how='left')
+    add_cols(df, g[['人の流れ（見積もり）', 'うち駅から']].where(pd.Series(ok)).set_axis(df.index), '人の流れ')
+
+
+# ---------- 商店街・歩行者道路 ----------
+STREET = '商店街|商店会|銀座|仲見世|仲店|アーケード|横丁|横町|モール|中央街|一番街'
+STREET_COLOR = {'商店街': [200, 60, 50], '歩行者専用道路': [47, 142, 90], '屋根つきの通り': [217, 130, 43], '商店街らしい通り': [140, 80, 170], 'ふつうの道': [150, 160, 172]}
+
+
+def street_query(box, all_):
+    b = '(' + ','.join(f'{v:.4f}' for v in box) + ')'
+    if all_:
+        q = f'way["highway"~"^(pedestrian|living_street|residential|unclassified|tertiary|secondary|primary|footway|service)$"]{b};'
+    else:
+        q = f'way["highway"="pedestrian"]{b};way["highway"]["name"~"{STREET}"]{b};way["highway"]["covered"~"^(yes|arcade)$"]{b};way["highway"]["abutters"="retail"]{b};'
+    return f'[out:json][timeout:90];\n({q}way["landuse"="retail"]{b};);\nout geom;'
+
+
+def street_kind(t):
+    name = unicodedata.normalize('NFKC', str(t.get('name:ja') or t.get('name') or ''))
+    if t.get('landuse') == 'retail' or t.get('abutters') == 'retail' or re.search(STREET, name):
+        return '商店街'
+    if t.get('highway') == 'pedestrian':
+        return '歩行者専用道路'
+    if t.get('covered') in ('yes', 'arcade'):
+        return '屋根つきの通り'
+    return 'ふつうの道'
+
+
+def streets(ways, flat):
+    """道・区域を、同じ名前でつながっているものごとに1つの通りにまとめる → 表（形はメートルの平面）"""
+    import shapely
+    P = {}
+    for k, (t, c) in enumerate(ways):
+        kind = street_kind(t)
+        if kind == 'ふつうの道' and t.get('highway') in ('footway', 'service'):
+            continue
+        xy = flat(c[:, 1], c[:, 0])
+        area = len(xy) > 3 and (c[0] == c[-1]).all() and (t.get('landuse') == 'retail' or t.get('area') == 'yes')
+        g = shapely.Polygon(xy).buffer(0) if area else shapely.LineString(xy)
+        if g.is_empty:
+            continue
+        name = t.get('name:ja') or t.get('name')
+        key = (kind, name) if name else (kind, None) if kind != 'ふつうの道' else (kind, k)
+        P.setdefault(key, []).append((g, area, t.get('covered') in ('yes', 'arcade'), t.get('highway') == 'pedestrian'))
+    out = []
+    for (kind, name), G in P.items():
+        # 同じ名前でも離れていれば別の通り（名前があれば150m、無ければ5mまでをつながっているとみなす）
+        gap = 75 if isinstance(name, str) else 2.5
+        geo = np.array([g[0] for g in G], dtype=object)
+        lump = shapely.get_parts(shapely.union_all(shapely.buffer(geo, gap)))
+        for q in lump:
+            w = shapely.intersects(q, geo)
+            line = [g for g, z in zip(G, w) if z]
+            m = sum(g[0].length for g in line if not g[1])
+            out.append((name if isinstance(name, str) else '（名前なし）', kind, m, any(g[2] for g in line), any(g[3] for g in line), shapely.union_all([g[0] for g in line])))
+    return pd.DataFrame(out, columns=['通りの名前', '通りの種類', '長さ(m)', '屋根つき', '歩行者専用', 'g'])
+
+
+def sample_streets():
+    # 店のサンプルの、店が集まっている所に作った、架空の通り
+    d = sample_main().dropna(subset=['緯度', '経度'])
+    y, x = d['緯度'].to_numpy(float), d['経度'].to_numpy(float)
+    left, out = np.ones(len(d), bool), []
+    for t in ({'highway': 'pedestrian', 'name': '青葉銀座商店街', 'covered': 'yes'}, {'highway': 'pedestrian', 'name': 'みどり遊歩道'}, {'highway': 'residential', 'name': 'ふつう通り'}):
+        D = dist_m(y[:, None], x[:, None], y[None], x[None]) + np.where(left[:, None] & left[None], 0, 1e9)
+        k = np.sort(D, axis=1)[:, 9].argmin()   # 10軒が一番近くに集まっている所
+        h = np.argsort(D[k])[:10]
+        o = h[best_order(D[np.ix_(h, h)], None)]
+        out.append((t, np.c_[x[o], y[o]]))
+        left[D[k] < 600] = False
+    return out
+
+
+def page_street(df, la, lo):
+    st.caption('店が、商店街・歩行者専用道路・屋根つきの通り（アーケード）のどこにあるかを調べます。')
+    ok = np.isfinite(la) & np.isfinite(lo)
+    shop, kind = shop_filter(df, ok, '数える店', 'sr:k', ('駅', 'バス停'))
+    need(shop.any(), '店がありません')
+    all_ = False
+    if st.checkbox('サンプルの通りを使う（架空）', value=S.name.startswith('サンプル'), key='sr:s'):
+        ways, fid = None, 'sample'
+    else:
+        with st.expander('通りのデータのダウンロード方法（無料）', expanded=True):
+            all_ = st.checkbox('ふつうの道も入れて、店の並び方から商店街を探す（ファイルが大きくなります）', key='sr:all', help='OpenStreetMap に商店街として登録されていない通りも、見つけられます')
+            y, x = la[shop], lo[shop]
+            box = [np.quantile(y, .01) - .003, np.quantile(x, .01) - .003, np.quantile(y, .99) + .003, np.quantile(x, .99) + .003]
+            km = float(dist_m(box[0], box[1], box[2], box[3])) / 1000
+            if km > (10 if all_ else 40):
+                st.warning(f'範囲が約{km:.0f}kmと広いので、失敗するかもしれません。店を1つの市区町村くらいにしぼるのがおすすめです。')
+            q = street_query(box, all_)
+            st.link_button('通りの検索ページを開く（Overpass turbo）', 'https://overpass-turbo.eu/?Q=' + quote(q, safe=''))
+            st.markdown('''1. 開いたページで「実行（Run）」を押す
+2. 「エクスポート（Export）」→「GeoJSON」の「ダウンロード（download）」を押す
+3. 保存したファイルを、下で選ぶ
+
+データの出典: © OpenStreetMap contributors（[ODbL](https://www.openstreetmap.org/copyright)）''')
+            st.code(q, language=None)
+        up = st.file_uploader('通りのデータ（GeoJSON）', type=['geojson', 'json', 'zip'], key='sr:up')
+        need(up, '通りのデータを選んでください')
+        fid = up.file_id
+    lat0 = float(np.median(la[shop]))
+    flat = lambda a, b: np.c_[np.radians(b) * R * np.cos(np.radians(lat0)), np.radians(a) * R]
+    if S.get('sr_id') != (fid, lat0):
+        with st.spinner('通りを読んでいます…'):
+            try:
+                S.sr_t, S.sr_id = streets(sample_streets() if fid == 'sample' else read_ways(up.getvalue(), up.name, True), flat), (fid, lat0)
+            except Exception as e:
+                st.error(f'読み込めませんでした: {e}')
+                st.stop()
+    T = S.sr_t.copy()
+    need(len(T), '使える通りがありません')
+    import shapely
+    a, b = st.columns(2)
+    reach = a.number_input('通りから何m以内の店を、その通りの店とするか', 5, 100, 25, step=5, key='sr:r', help='店の点は建物の真ん中にあることが多いので、道の幅より少し広くします')
+    th = b.number_input('商店街らしいとみなす、100mあたりの店の数', 1., 30., 5., step=1., key='sr:t', help='ふつうの道のうち、店が5軒以上あって、これより店が多い通りを「商店街らしい通り」にします')
+    pt_ = shapely.points(flat(la[shop], lo[shop]))
+    at = np.flatnonzero(shop)
+
+    def attach(kinds):
+        """決めた種類の通りの中で、一番近いものに店を結びつける → 店ごとの通りの番号・距離"""
+        idx, dist = np.full(len(at), -1), np.full(len(at), np.nan)
+        w = np.flatnonzero(T['通りの種類'].isin(kinds))
+        if len(w):
+            z = shapely.STRtree(T['g'].to_numpy()[w])
+            (p, k), d = z.query_nearest(pt_, max_distance=float(reach), return_distance=True, all_matches=False)
+            idx[p], dist[p] = w[k], d
+        return idx, dist
+    # 商店街などに入る店を先に決め、残りをふつうの道に結びつける
+    sp = ['商店街', '歩行者専用道路', '屋根つきの通り']
+    idx, dist = attach(sp)
+    i2, d2 = attach(['ふつうの道'])
+    rest = idx < 0
+    idx[rest], dist[rest] = i2[rest], d2[rest]
+    cnt = np.bincount(idx[idx >= 0], minlength=len(T))
+    T['店の数'] = cnt
+    T['100mあたりの店'] = (cnt / T['長さ(m)'].where(T['長さ(m)'] >= 30) * 100).round(1)
+    like = (T['通りの種類'] == 'ふつうの道') & (T['店の数'] >= 5) & (T['100mあたりの店'] >= th)
+    T.loc[like, '通りの種類'] = '商店街らしい通り'
+    if kind:
+        kv = df[kind].astype('string').str.strip().to_numpy(object)[at]
+        T['多い種類'] = [''] * len(T)
+        for k in np.unique(idx[idx >= 0]):
+            T.loc[k, '多い種類'] = '、'.join(f'{n}{c}' for n, c in pd.Series(kv[idx == k]).value_counts().head(3).items())
+    where = np.where(idx >= 0, T['通りの種類'].to_numpy(object)[idx], 'どの通りからも遠い')
+    where = np.where(where == 'ふつうの道', 'そのほか', np.where(where == 'どの通りからも遠い', 'そのほか', where))
+    c0 = pd.Series(where).value_counts()
+    metrics([('調べた店', f'{len(at):,}')] + [(k, f'{c0[k]:,}（{c0[k] / len(at):.0%}）') for k in list(sp) + ['商店街らしい通り'] if k in c0])
+    # 地図
+    back = lambda g: [np.c_[np.degrees(p[:, 0] / (R * np.cos(np.radians(lat0)))), np.degrees(p[:, 1] / R)].round(6).tolist() for p in [shapely.get_coordinates(q) for q in shapely.get_parts(shapely.boundary(g) if g.geom_type.endswith('Polygon') else g)]]
+    v = T[T['通りの種類'] != 'ふつうの道']
+    rows = [{'path': p, 'c': STREET_COLOR[k], 'tip': f'{n}（{k}）\n店: {c}\n長さ: {m:,.0f}m'} for n, k, c, m, g in zip(v['通りの名前'], v['通りの種類'], v['店の数'], v['長さ(m)'], v['g']) for p in (sum((back(q) for q in shapely.get_parts(g)), []))]
+    colr = [STREET_COLOR.get(k, [150, 160, 172]) for k in where]
+    nm = df[pick_name(df)].astype(str).to_numpy()[at]
+    lay = ([pdk.Layer('PathLayer', pd.DataFrame(rows), get_path='path', get_color='c', width_min_pixels=5, opacity=.7, pickable=True)] if rows else []) + [points(la[shop], lo[shop], colr, [f'{n}\n{w}' for n, w in zip(nm, where)], 4)]
+    draw(lay, la[shop], lo[shop])
+    legend([(STREET_COLOR[k], k) for k in STREET_COLOR if k in set(where) | set(v['通りの種類'])] + [([150, 160, 172], 'そのほかの店')], '通りの種類')
+    if fid != 'sample' and not len(v):
+        st.info('商店街や歩行者専用道路が見つかりませんでした。OpenStreetMap に登録されていないことがあるので、「ふつうの道も入れて」にチェックして、ダウンロードし直してみてください。')
+    st.write('**通りごとの店の数**')
+    tab = v.drop(columns='g').sort_values('店の数', ascending=False).assign(**{'長さ(m)': lambda d: d['長さ(m)'].round(), '屋根つき': lambda d: np.where(d['屋根つき'], '○', ''), '歩行者専用': lambda d: np.where(d['歩行者専用'], '○', '')})
+    show(tab.head(200), hide_index=True)
+    download(tab, 'streets.csv')
+    if kind and len(c0) > 1:
+        st.write(f'**通りの種類ごとの、{kind}の割合（%）**')
+        x = pd.crosstab(pd.Series(kv, name=kind), pd.Series(where, name='通り'), normalize='columns').mul(100).round(1)
+        x['全体'] = (pd.Series(kv).value_counts(normalize=True) * 100).round(1)
+        show(x.sort_values('全体', ascending=False).reset_index())
+        st.caption('全体より割合が大きい種類は、その通りに多い店です。')
+    st.caption('商店街は、通りの名前（商店街・銀座・横丁など）と、OpenStreetMap の登録で見分けています。登録されていない商店街は出てきません。')
+    new = pd.DataFrame({'通りの種類': None, '通りの名前': None, '通りまでの距離(m)': np.nan}, index=df.index)
+    ix = df.index[at]
+    new.loc[ix, '通りの種類'] = where
+    hit = (idx >= 0) & (where != 'そのほか')
+    new.loc[ix[hit], '通りの名前'] = T['通りの名前'].to_numpy(object)[idx[hit]]
+    new.loc[ix[hit], '通りまでの距離(m)'] = dist[hit].round(1)
+    add_cols(df, new, '商店街・歩行者道路')
 
 
 # ---------- 最短ルート ----------
@@ -1752,10 +2338,11 @@ def page_route(df, la, lo):
             need(up, '道路データを選んでください')
             fid = up.file_id
         fast = mode == '車' and st.checkbox('高速道路も使う', key='rt:f')
-        if S.get('rt_id') != (fid, mode, fast):
+        like = mode == '徒歩' and st.checkbox('商店街・歩行者専用道路を優先して歩く', key='rt:lk', help='少し遠回りになっても、商店街・歩行者専用道路・アーケードを選びます。道のりは、実際の長さで出します')
+        if S.get('rt_id') != (fid, mode, fast, like):
             with st.spinner('道路を読んでいます…'):
                 try:
-                    S.rt_g, S.rt_id = road_graph(sample_roads() if fid == 'sample' else read_roads(up.getvalue(), up.name), mode, fast), (fid, mode, fast)
+                    S.rt_g, S.rt_id = road_graph(sample_roads() if fid == 'sample' else read_ways(up.getvalue(), up.name), mode, fast, like), (fid, mode, fast, like)
                 except Exception as e:
                     st.error(f'読み込めませんでした: {e}')
                     st.stop()
@@ -2092,6 +2679,9 @@ START = '''**この順番で使います**
 | どこにある？ | 地図 |
 | 500mごとに数えたい | メッシュ集計 |
 | 人が多いのに店が少ない場所は？ | 人口と店 |
+| 1万人あたりのコンビニの数は？ | 人口と店 |
+| 人がたくさん通る場所は？ | 人の流れ |
+| 商店街の店はどれ？ | 商店街・歩行者道路 |
 | どの順番で回ると短い？ | 最短ルート |
 | 駅まで何m？近くに何店？ | 近くの施設 |
 | この店の1km以内は？ | 商圏 |
@@ -2114,6 +2704,8 @@ TROUBLE = '''**地図が出ない・点がない**
 **背景だけ出ない**: 通信が切れているか、国土地理院のサーバーが混んでいます。「地図の背景」を別のものに変えてみてください
 
 **2つのデータをいっしょに使いたい**: 「データを選ぶ」で、両方のファイルを選びます。駅とラーメン屋のような、ちがう形のデータも「名前・種類・緯度・経度」をそろえて1つの表にします。人口などのメッシュ統計だけは別で、「人口と店」の画面で選びます
+
+**自動で読み込めない**: 公式サイトが混んでいるか、場所が変わっています。公式のページからダウンロードして「ファイルを選ぶ」で使えます。zipをアプリと同じ場所の data フォルダに置くと、次からはそこから読みます
 
 **住所しかない**: 「住所から位置」で、緯度・経度の列を付けられます
 
@@ -2200,18 +2792,47 @@ HELP = {
 
 **手順**
 1. 店のデータ（OpenStreetMap など）を「データを選ぶ」で読む
-2. 「人口と店」を開き、e-Stat のメッシュ統計を選ぶ
+2. 「人口と店」を開き、「この場所の人口を読み込む」を押す（ファイルを選んでもよい）
 3. 数える店の種類をしぼる
 4. 地図と「人が多いのに店が少ない場所」を見る
 
 **見方**
 - **1店あたりの人口**: 多いほど、1つの店に対して人が多い場所です
+- **率**: 「コンビニ率（1万人あたり）」のように、人口に対する店の数を種類ごとに出します。単位は1万人・1,000人・1人から選べます
 - **店が0**: 地図では灰色です。表では一番上に出ます
 - **周りの8メッシュも含める**: となりの店にも行けるので、ふつうはこちらを使います
 
 **注意**
 - OpenStreetMap は、店の登録もれや、つぶれた店が残っていることがあります。店が0でも、本当に無いとは限りません
 - 人口は住んでいる人の数です。オフィス街や駅前では、昼にいる人の数とは大きくちがいます
+''',
+'人の流れ': '''
+**できること**: 500mごとに、1日にどれくらいの人が来るかを見積もります。実測のデータ（1km）も見られます。
+
+**手順**
+1. 「駅と人口から見積もる」を選ぶ
+2. 人口と駅を用意する。どちらも「自動で読み込む」のボタンで取れます
+3. 地図と「人の流れが多いのに、店が少ない場所」を見る
+
+**見積もりの考え方**
+- 駅を使う人（乗降客数の半分）と、外に出る住民を、近い所ほど多く来るように分けます
+- 「店が多い所ほど、人が集まる」をONにすると、にぎやかな所に多く分けます
+
+**実測を使うとき**: 国土交通省の「全国の人流オープンデータ」は、携帯電話の位置情報から出した滞在人口です。昼と夜、平日と休日を比べられます。無料の登録が必要です。
+
+**注意**: 見積もりは、実際に数えた人数ではありません。場所どうしを比べるために使ってください。
+''',
+'商店街・歩行者道路': '''
+**できること**: 店が、商店街・歩行者専用道路・屋根つきの通りのどこにあるかを付けます。
+
+**手順**
+1. 画面のリンクから、通りのデータをダウンロードして選ぶ
+2. 地図と「通りごとの店の数」を見る
+3. 「今の表に列を追加する」を押すと、通りの種類と名前が付き、ほかの処理でも使えます
+
+**商店街が出てこないとき**: OpenStreetMap に登録されていないことがあります。「ふつうの道も入れて」にチェックすると、店の並び方から「商店街らしい通り」を探します。
+
+**歩くルートで使う**: 「最短ルート」で道路データを使うとき、「商店街・歩行者専用道路を優先して歩く」を選べます。
 ''',
 '近くの施設': '''
 **できること**: 今の表の1行ごとに、駅や競合店までの距離と、近くにある数を計算します。
@@ -2314,7 +2935,7 @@ def title_bar():
 # ---------- 画面 ----------
 TYPES = ['csv', 'txt', 'xlsx', 'geojson', 'json', 'zip', 'gpkg']
 MAP = '🗺️ 地図'
-PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense}
+PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense}
 title_bar()
 with st.expander('データを選ぶ', expanded='df' not in S):
     fs = st.file_uploader('いくつでも選べます。CSV・Excel・GeoJSON（OpenStreetMap など）・シェープファイル（zip）・e-Stat のメッシュ統計', type=TYPES, accept_multiple_files=True, key='main_up')
@@ -2350,12 +2971,16 @@ with st.expander('データを選ぶ', expanded='df' not in S):
         st.rerun()
 with st.expander('店のデータをダウンロードする（OpenStreetMap）'):
     osm_guide()
+with st.expander('駅・バス停をボタンで読み込む'):
+    preset_box()
 if 'df' not in S:
     st.info('緯度・経度、住所、メッシュコードのどれかの列があるデータを選ぶか、サンプルデータで試してください。')
     st.stop()
 st.caption(f'{S.name}　{len(S.df):,}行 × {S.df.shape[1]}列')
 with st.expander('位置に使う列'):
     LA, LO = locate(S.df, f'main{S.get("load_no", 0)}')   # データを替えたら、位置の列も選び直す
+_k = np.isfinite(LA) & np.isfinite(LO)
+S.box = [float(np.quantile(v[_k], q)) for v in (LA, LO) for q in (.005, .995)] if _k.any() else None   # 自動で読み込む範囲
 BG = st.selectbox('地図の背景', MAPS, index=MAPS.index(MAP_STYLE) if MAP_STYLE in MAPS else 0)
 if S.get('msg'):
     st.success(S.pop('msg'))
