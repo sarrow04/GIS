@@ -1,5 +1,7 @@
-# GIS（地図）分析アプリ v11（Streamlit）  2026-12-24
+# GIS（地図）分析アプリ v13（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v13: 「最短ルート」で、「駅1・神社2・ラーメン1」のように種類ごとの数を決められるように
+#   v12: 「最短ルート」で、滞在時間を種類・場所ごとに変えられるように。希望の順番のルートと、最短ルートを比べられるように
 #   v11: 「最短ルート」で、合計の道のりが一番短くなる場所の組み合わせを自動で選べるように。自分で選ぶ一覧は、出発地から近い順に
 #   v10: データを複数まとめて選べるように（1つの表にまとめる）。「近くの施設」で、今の表の中の種類（駅など）を相手に選べるように
 #   v9: OpenStreetMap の種類を追加（ラーメン・寿司・ファミレス・神社・寺・駅・公園など）。「最短ルート」を追加（回る場所を選ぶと、短い順番と道を出す）
@@ -658,15 +660,19 @@ def best_order(D, end):
     return best
 
 
-def best_set(D, k):
-    """0番から出て最後の番号で終わる間に、k か所を回る。合計が一番短くなる組み合わせ → 選んだ番号（回る順）"""
+def best_set(D, k, group=None):
+    """0番から出て最後の番号で終わる間に、k か所を回る。合計が一番短くなる組み合わせ → 選んだ番号（回る順）
+    group: 1番からの場所の種類の番号。これを渡すときの k は、種類ごとの数のリスト"""
     z = len(D) - 1
-    k = min(k, z - 1)
     free = np.arange(1, z)
+    gr = np.r_[-1, np.zeros(z - 1, int) if group is None else np.asarray(group), -1]
+    want = np.minimum(np.atleast_1d(k), np.bincount(gr[1:z], minlength=np.size(k)))
+    k = int(want.sum())
 
     def insert(p):
         """道順 p に、入れても一番のびない1か所を足す"""
-        out = free[~np.isin(free, p)]
+        left = want - np.bincount(gr[p[1:-1]], minlength=len(want))   # 種類ごとの、あと何か所
+        out = free[~np.isin(free, p) & (left[gr[free]] > 0)]
         a, b = p[:-1], p[1:]
         c = D[a][:, out] + D[out][:, b].T - D[a, b][:, None]
         i, j = np.unravel_index(c.argmin(), c.shape)
@@ -689,13 +695,13 @@ def best_set(D, k):
         return p
     # どの場所も1回ずつ「最初の1か所」にして道順を作り、良いものだけを、場所の入れかえでさらに短くする
     P = []
-    for c in free:
+    for c in free[want[gr[free]] > 0]:
         p = np.array([0, c, z])
         while len(p) < k + 2:
             p = insert(p)
         P.append((cost(p), tuple(p)))
     best, low = None, np.inf
-    for _, p in sorted(set(P))[:40]:
+    for _, p in sorted(set(P))[:40 if group is None else 80]:
         p = turn(np.array(p))
         while True:
             c0 = cost(p)
@@ -1626,14 +1632,36 @@ def page_route(df, la, lo):
             use = a.multiselect(f'{kind}（空なら全部）', values_of(d[kind]), key=f'rt:k{n0}')
             if use:
                 cand &= d[kind].astype('string').str.strip().isin(use).fillna(False).to_numpy(bool)
-        num = b.number_input('何か所回るか', 1, 30, 10)
+        want = None   # 種類ごとの数 {種類: 数}
+        if kind:
+            ks0 = d[kind].astype('string').str.strip()
+            if b.radio('数の決め方', ['全部で何か所', '種類ごとに決める'], horizontal=True, key='rt:m').startswith('種類'):
+                need(use, f'左の「{kind}」で、回りたい種類を選んでください（いくつでも）。例: 駅、神社、ラーメン、コンビニ')
+                st.caption('種類ごとの、回る数（合わせて30か所まで）')
+                have = {k: int((cand & (ks0 == k).fillna(False).to_numpy(bool)).sum()) for k in use}
+                cc = st.columns(3)
+                want = {k: cc[q % 3].number_input(k, 0, 30, 1, key=f'rt:q{n0}:{k}') for q, k in enumerate(use)}
+                few = [f'{k}（{have[k]}か所しかない）' for k in use if want[k] > have[k]]
+                if few:
+                    st.warning('データにある分だけ回ります: ' + '、'.join(few))
+                want = {k: min(v, have[k]) for k, v in want.items() if min(v, have[k])}
+                need(want, '回る数を1以上にしてください')
+                need(sum(want.values()) <= 30, f'合わせて{sum(want.values())}か所です。30か所までに減らしてください')
+        num = sum(want.values()) if want else b.number_input('何か所回るか', 1, 30, 10)
         stop = [i for i in near if cand[i]]
         need(stop, '回る場所の候補がありません')
         if len(stop) < num:
             st.warning(f'候補が{len(stop)}か所しかないので、全部を回ります。')
         one = min(num, len(stop)) == 1
+
+        def nearest(c):
+            """近い順の候補 c から、決めた数だけ取る"""
+            if not want:
+                return c[:num]
+            return [i for i in c if i in {j for k, v in want.items() for j in [q for q in c if ks0[q] == k][:v]}]
+        pool = stop
         if pickup == 1:
-            stop = stop[:num]
+            stop = nearest(stop)
     else:
         stop = st.multiselect('回る場所（30か所まで。近い順に並んでいます。選ぶ順番は気にしなくて大丈夫です）', near, format_func=lambda i: f'{lab[i]} {far[i]:,.0f}m' if far[i] < 1000 else f'{lab[i]} {far[i] / 1000:,.1f}km', max_selections=30, key=f'rt:l{n0}')
         need(stop, '回る場所を選んでください')
@@ -1647,21 +1675,28 @@ def page_route(df, la, lo):
             end = 1 + b.selectbox('最後に行く場所', range(len(stop)), format_func=lambda i: lab[stop[i]])
         else:
             fin = b.selectbox('最後に行く場所（回る数には入れません）', near, format_func=lambda i: lab[i], key=f'rt:g{n0}')
-            stop = [i for i in (stop if pickup == 0 else [i for i in near if cand[i] and i != fin][:num]) if i != fin]
+            pool = [i for i in pool if i != fin]
+            stop = pool if pickup == 0 else nearest(pool)
             goal = 1
     if pickup == 0:
         # 候補が多いときは、出発地（と最後の場所）に近い300か所から選ぶ
         ey, ex = (y[fin], x[fin]) if goal else (sy, sx)
-        stop = sorted(stop, key=lambda i: far[i] + float(dist_m(ey, ex, y[i], x[i])))[:300]
+        stop = sorted(stop, key=lambda i: far[i] + float(dist_m(ey, ex, y[i], x[i])))
+        if want:   # 種類ごとに同じくらいの数を、候補に残す
+            names = list(want)
+            stop = [i for k in names for i in [q for q in stop if ks0[q] == k][:max(300 // len(names), want[k])]]
+            grp, quota = [names.index(ks0[i]) for i in stop], [want[k] for k in names]
+        else:
+            stop, grp, quota = stop[:300], None, int(num)
         if len(stop) > num:
             ky, kx = np.r_[sy, y[stop], ey], np.r_[sx, x[stop], ex]
             K = dist_m(ky[:, None], kx[:, None], ky[None], kx[None])
             if end is None:
                 K[:, -1] = 0   # どこで終わってもよい
-            key = (K.round(2).tobytes(), int(num))
+            key = (K.round(2).tobytes(), str(quota), str(grp))
             if S.get('rt_pk') != key:
                 with st.spinner('一番短くなる組み合わせを探しています…'):
-                    S.rt_ps, S.rt_pk = best_set(K, int(num)), key
+                    S.rt_ps, S.rt_pk = best_set(K, quota, grp), key
             stop = [stop[i - 1] for i in S.rt_ps]
         stop = sorted(stop, key=lambda i: far[i])
     if goal:
@@ -1672,8 +1707,26 @@ def page_route(df, la, lo):
     mode = b.radio('移動', ['徒歩', '自転車', '車'], horizontal=True)
     a, b, c = st.columns(3)
     speed = a.number_input('速さ（時速km）', 1., 80., {'徒歩': 4.8, '自転車': 12., '車': 20.}[mode], key=f'rt:v{mode}', help='徒歩4.8kmは、不動産の表示と同じ「1分80m」です。車で道路データを使うときは、道の種類ごとの速さで計算するので、ここの値は使いません')
-    stay = b.number_input('1か所の滞在（分）', 0, 600, 0)
+    stay0 = b.number_input('1か所の滞在（分）', 0, 600, 0)
     t0 = c.time_input('出発の時刻', value=pd.Timestamp('2000-01-01 10:00').time())
+    # 滞在時間（番号は Y・X と同じ。0番は出発地）
+    stay = np.r_[0, np.full(len(stop), stay0)].astype(float)
+    if goal:
+        stay[-1] = 0   # 最後に行く場所は、着いたら終わり
+    if st.checkbox('滞在時間を、種類や場所ごとに変える', key='rt:d'):
+        ks = d[kind].astype('string').fillna('種類なし').tolist() if kind else None
+        by = {}
+        if kind:
+            todo = list(dict.fromkeys(ks[i] for i in stop[:len(stop) - goal]))
+            st.caption(f'{kind}ごとの滞在（分）')
+            cc = st.columns(3)
+            for q, k in enumerate(todo):
+                by[k] = cc[q % 3].number_input(k, 0, 1440, stay0, key=f'rt:dk{n0}:{k}:{stay0}')
+        with st.expander('場所ごとに変える', expanded=not kind):
+            cc = st.columns(2)
+            for q, i in enumerate(stop):
+                v = 0 if goal and q == len(stop) - 1 else by.get(ks[i], stay0) if kind else stay0
+                stay[q + 1] = cc[q % 2].number_input(lab[i], 0, 1440, v, key=f'rt:di{n0}:{i}:{v}')
     # 道のり
     net = st.radio('道のりの計算', ['直線から見積もる（準備なし）', '道路データを使う（正確）'], horizontal=True, key='rt:n').startswith('道路')
     n = len(Y)
@@ -1732,40 +1785,80 @@ def page_route(df, la, lo):
     if S.get('rt_key') != key:   # 滞在時間などを変えただけなら、順番は計算し直さない
         S.rt_o, S.rt_key = best_order(D, end), key
     o = S.rt_o
-    tour = o + ([0] if end == 'back' else [])
-    leg = [path(i, j) for i, j in zip(tour, tour[1:])]
-    dist, sec = sum(v[1] for v in leg), sum(v[2] for v in leg)
+    back = [0] if end == 'back' else []
     base = list(range(n)) if not isinstance(end, int) else [k for k in range(n) if k != end] + [end]
-    base = base + ([0] if end == 'back' else [])
     cost = lambda q: sum(D[i, j] for i, j in zip(q, q[1:]))
-    items = [('回る場所', f'{len(stop) - goal}か所' + ('＋最後' if goal else '')), ('道のり', f'{dist / 1000:,.2f}km'), ('移動の時間', hm(sec))]
-    if stay:
-        items.append(('滞在も入れた時間', hm(sec + stay * 60 * len(stop))))
-    if len(stop) > 2 and cost(base) > 0:
-        items.append(('近い順に回るのと比べて' if pickup < 2 else '選んだ順のままと比べて', f'-{(1 - cost(tour) / cost(base)) * 100:.0f}%' if cost(tour) < cost(base) * .995 else '同じ'))
-    metrics(items)
+
+    def make(order):
+        """順番 → 道・道のり・時間・時刻の表"""
+        t = order + back
+        leg = [path(i, j) for i, j in zip(t, t[1:])]
+        now, cum, rows = pd.Timestamp.combine(pd.Timestamp('2000-01-01'), t0), 0., [('発', name[0], t0.strftime('%H:%M'), None, None, None, None, 0., Y[0], X[0])]
+        for k, (j, v) in enumerate(zip(t[1:], leg), 1):
+            now += pd.Timedelta(seconds=v[2])
+            cum += v[1]
+            last = bool(back) and k == len(leg)
+            come = now.round('min').strftime('%H:%M')
+            now += pd.Timedelta(minutes=0 if last else stay[j])
+            rows.append(('戻る' if last else str(k), name[j], come, None if last else int(stay[j]), None if last else now.round('min').strftime('%H:%M'), round(v[1]), max(1, round(v[2] / 60)) if v[1] > 1 else 0, round(cum / 1000, 2), Y[j], X[j]))
+        tab = pd.DataFrame(rows, columns=['順番', '場所', '着く時刻', '滞在(分)', '出る時刻', '前からの道のり(m)', '前からの時間(分)', 'ここまで(km)', '緯度', '経度'])
+        if not stay.any():
+            tab = tab.drop(columns=['滞在(分)', '出る時刻'])
+        return {'order': order, 'tour': t, 'leg': leg, 'dist': cum, 'sec': sum(v[2] for v in leg), 'end': now, 'tab': tab}
+    best = make(o)
+    # 希望ルート
+    wish = None
+    if len(stop) > 1 and st.checkbox('希望の順番と比べる', key='rt:c'):
+        can = [k for k in range(1, n) if k != end]
+        w = st.multiselect('行きたい順にタップしてください', can, format_func=lambda k: lab[stop[k - 1]], placeholder='1番目から順に選ぶ', key=f'rt:h{n0}:{stop}:{end}')
+        st.caption('途中まででも大丈夫です。選んでいない場所は、その後を一番短い順番で回ります。' + (f'最後は「{name[end]}」です。' if isinstance(end, int) else ''))
+        if w:
+            rest = [k for k in can if k not in w]
+            tail = [0] if end == 'back' else [end] if isinstance(end, int) else []
+            m = [w[-1]] + rest + tail   # 最後に選んだ場所から、残りを回って終わりまで
+            sub = [m[k] for k in best_order(D[np.ix_(m, m)], len(m) - 1 if tail else None)]
+            wish = make([0] + w[:-1] + (sub[:-1] if end == 'back' else sub))
+    items = [('回る場所', f'{len(stop) - goal}か所' + ('＋最後' if goal else ''))]
+    if wish is None:
+        items += [('道のり', f'{best["dist"] / 1000:,.2f}km'), ('移動の時間', hm(best['sec']))]
+        if stay.any():
+            items += [('滞在の合計', hm(stay.sum() * 60)), ('全部の時間', hm(best['sec'] + stay.sum() * 60))]
+        if len(stop) > 2 and cost(base + back) > 0:
+            c0, c1 = cost(base + back), cost(best['tour'])
+            items.append(('近い順に回るのと比べて' if pickup < 2 else '選んだ順のままと比べて', f'-{(1 - c1 / c0) * 100:.0f}%' if c1 < c0 * .995 else '同じ'))
+        metrics(items)
+        R_ = best
+    else:
+        dm, ds = wish['dist'] - best['dist'], (round(wish['sec'] / 60) - round(best['sec'] / 60)) * 60   # 表に出る分の差と合わせる
+        plus = lambda v, t: 'ほぼ同じ' if abs(v) < 30 else ('+' if v > 0 else '-') + t
+        gap = plus(ds, hm(abs(ds)))
+        st.write('**最短ルートと希望ルートの比較**')
+        clock = lambda e: (f'{(e.normalize() - pd.Timestamp("2000-01-01")).days}日後の' if e.normalize() > pd.Timestamp('2000-01-01') else '') + e.strftime('%H:%M')
+        show(pd.DataFrame({'': ['道のり', '移動の時間', '滞在の合計', '全部の時間', '終わる時刻'],
+                           '最短': [f'{best["dist"] / 1000:,.2f}km', hm(best['sec']), hm(stay.sum() * 60), hm(best['sec'] + stay.sum() * 60), clock(best['end'].round('min'))],
+                           '希望': [f'{wish["dist"] / 1000:,.2f}km', hm(wish['sec']), hm(stay.sum() * 60), hm(wish['sec'] + stay.sum() * 60), clock(wish['end'].round('min'))],
+                           '希望のほうが': [plus(dm, f'{abs(dm) / 1000:,.2f}km'), gap, '同じ', gap, gap]}), hide_index=True)
+        R_ = wish if st.radio('くわしく見るルート', ['最短', '希望'], horizontal=True, key='rt:q') == '希望' else best
     if pickup == 0:
         st.caption('場所の組み合わせは、直線の距離で選んでいます。' + ('そのあとの順番と道は、道路データで計算しています。' if net else ''))
-    # 地図
-    line = pd.DataFrame({'path': [v[0].round(6).tolist() for v in leg]})
+    # 地図（くわしく見る方を上に、番号つきで出す）
+    BLUE, ORANGE = [31, 78, 134], [217, 130, 43]
+    lay = []
+    for v, c, w in sorted([(best, BLUE, 4)] + ([(wish, ORANGE, 4)] if wish else []), key=lambda q: q[0] is R_):
+        line = pd.DataFrame({'path': [q[0].round(6).tolist() for q in v['leg']]})
+        lay.append(pdk.Layer('PathLayer', line, get_path='path', get_color=c, width_min_pixels=w if v is R_ else 9, opacity=.85 if v is R_ else .45, cap_rounded=True, joint_rounded=True))
+    o, tour, main = R_['order'], R_['tour'], ORANGE if R_ is wish else BLUE
     mark = [str(k) if k else '発' for k in range(n)]
     pos = pd.DataFrame({'lo': X[o], 'la': Y[o], 't': mark})
-    lay = [pdk.Layer('PathLayer', line, get_path='path', get_color=[31, 78, 134], width_min_pixels=4, opacity=.8, cap_rounded=True, joint_rounded=True),
-           points(Y[o], X[o], [[200, 60, 50]] + [[31, 78, 134]] * (n - 1), [f'{m}: {name[i]}' for m, i in zip(mark, o)], 13),
-           pdk.Layer('TextLayer', pos, get_position='[lo, la]', get_text='t', get_size=15, get_color=[255, 255, 255])]
-    allp = np.concatenate([v[0] for v in leg])
+    lay += [points(Y[o], X[o], [[200, 60, 50]] + [main] * (n - 1), [f'{m}: {name[i]}' + (f'（{stay[i]:.0f}分）' if stay[i] else '') for m, i in zip(mark, o)], 13),
+            pdk.Layer('TextLayer', pos, get_position='[lo, la]', get_text='t', get_size=15, get_color=[255, 255, 255])]
+    allp = np.concatenate([q[0] for v in (best, wish) if v for q in v['leg']])
     draw(lay, allp[:, 1], allp[:, 0])
-    # 順番の表
-    now, cum, rows = pd.Timestamp.combine(pd.Timestamp('2000-01-01'), t0), 0., [('発', name[0], None, None, 0., t0.strftime('%H:%M'), Y[0], X[0])]
-    for k, (j, v) in enumerate(zip(tour[1:], leg), 1):
-        now += pd.Timedelta(seconds=v[2])
-        cum += v[1]
-        last = end == 'back' and k == len(leg)
-        rows.append(('戻る' if last else str(k), name[j], round(v[1]), max(1, round(v[2] / 60)) if v[1] > 1 else 0, round(cum / 1000, 2), now.round('min').strftime('%H:%M'), Y[j], X[j]))
-        now += pd.Timedelta(minutes=0 if last else stay)
-    out = pd.DataFrame(rows, columns=['順番', '場所', '前からの道のり(m)', '前からの時間(分)', 'ここまで(km)', '着く時刻', '緯度', '経度'])[['順番', '場所', '着く時刻', '前からの道のり(m)', '前からの時間(分)', 'ここまで(km)', '緯度', '経度']]
+    if wish:
+        legend([(BLUE, '最短ルート'), (ORANGE, '希望ルート')], '線の色')
+    out = R_['tab']
     show(out, hide_index=True)
-    st.caption(('道路データの上での最短です。' + ('車は、早く着く道を選びます。曲がってはいけない交差点・渋滞・時間帯の規制は入っていません。' if mode == '車' else '坂・信号待ち・工事は入っていません。')) if net else f'道のりは、直線の{ROAD_FACTOR}倍で見積もっています。川や線路で遠回りになる所は、道路データを使うと正確です。')
+    st.caption(('道路データの上での計算です。' + ('車は、早く着く道を選びます。曲がってはいけない交差点・渋滞・時間帯の規制は入っていません。' if mode == '車' else '坂・信号待ち・工事は入っていません。')) if net else f'道のりは、直線の{ROAD_FACTOR}倍で見積もっています。川や線路で遠回りになる所は、道路データを使うと正確です。')
     if len(stop) > 12:
         st.caption('13か所からは、ほぼ最短の順番です（全部の順番を調べきれないため、もっと短い順番が残っていることがあります）。')
     # Google マップ（スマホのブラウザは、途中の場所が3つまで）
@@ -1774,9 +1867,11 @@ def page_route(df, la, lo):
     for k in range(0, len(tour) - 1, 4):
         c = tour[k:k + 5]
         u = 'https://www.google.com/maps/dir/?api=1&origin=' + quote(pt_(c[0])) + '&destination=' + quote(pt_(c[-1])) + ('&waypoints=' + quote('|'.join(map(pt_, c[1:-1]))) if len(c) > 2 else '') + '&travelmode=' + {'徒歩': 'walking', '自転車': 'bicycling', '車': 'driving'}[mode]
-        z = lambda q: '出発' if q == 0 else '戻る' if end == 'back' and q == len(tour) - 1 else str(q)
+        z = lambda q: '出発' if q == 0 else '戻る' if back and q == len(tour) - 1 else str(q)
         st.link_button(f'{z(k)} → {z(k + len(c) - 1)} を開く', u)
     st.caption('順番はこの画面のとおりですが、通る道は Google マップが選び直します。')
+    if wish:   # 比べているときは、2つのルートを1つのファイルに入れる
+        out = pd.concat([best['tab'].assign(ルート='最短'), wish['tab'].assign(ルート='希望')], ignore_index=True)
     download(out, 'route.csv', '順番の表をCSVで保存')
 
 
@@ -2139,10 +2234,15 @@ HELP = {
 2. 「回る場所」の選び方を決める
    - **アプリが選ぶ**: 種類と数（10か所など）を決めると、合計の道のりが一番短くなる組み合わせを選びます
    - **近い順**: 出発地から近い所を、順に選びます
+   - 上の2つでは、「種類ごとに決める」で「駅1・神社2・ラーメン1」のように数を分けられます
    - **自分で選ぶ**: 行きたい所を一覧から選びます
 3. 「終わり方」と「移動」を選ぶ
 4. 正確に出したいときは「道路データを使う」にして、画面のリンクから道路をダウンロードする
 5. 「Googleマップで道案内」のボタンで、そのまま歩ける
+
+**滞在時間**: 「滞在時間を、種類や場所ごとに変える」をONにすると、「ラーメン40分、神社15分」のように決められます。着く時刻と終わる時刻に入ります。
+
+**希望ルートと比べる**: 「希望の順番と比べる」をONにして、行きたい順にタップします。最短ルートと、道のり・終わる時刻を並べて出します。線は、青が最短、オレンジが希望です。
 
 **見方**
 - **道のりの計算**: 直線は、川や線路の遠回りが入らない目安です
