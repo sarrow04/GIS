@@ -1,5 +1,6 @@
-# GIS（地図）分析アプリ v15（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v16（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v16: 地図で一部の駅名が出なかったのを直した（駅を一番先に置き、重なる名前は位置をずらす。入らない名前は小さく出て、拡大すると大きくなる）
 #   v15: 地図に、駅名・市区町村名・町名を選んで出せるように。メッシュの表に「場所」「近い駅」を付けた
 #   v14: 「人の流れ」「商店街・歩行者道路」を追加。「人口と店」に、種類ごとの率（1万人あたりのコンビニ数など）を追加。
 #        人口・駅の乗降客数・バス停を、ボタンで読み込めるように（data フォルダに置いたファイルも使う）
@@ -1169,7 +1170,7 @@ def with_place(t, y, x):
 
 
 def name_layers(view, height):
-    """地図に重ねる名前。重なる所は、大事な方（市区町村 → 利用者の多い駅 → 町）だけを残す"""
+    """地図に重ねる名前。利用者の多い駅 → 市区町村 → 町の順に置き、重なるときは少しずらす"""
     if not NAMES:
         return []
     ppd = 512 * 2 ** view.zoom / 360   # 経度1度の長さ（画面の点の数）
@@ -1193,23 +1194,34 @@ def name_layers(view, height):
             w = w.assign(town=w['town'].str.replace('[一二三四五六七八九十〇]+丁目$', '', regex=True)).groupby(['city', 'town'], as_index=False)[['y', 'x']].mean()   # 丁目はまとめて1つの名前にする
             w = w[w['y'].between(y0, y1) & w['x'].between(x0, x1)]
             P += [(n, a, b, 2) for n, a, b in zip(w['town'], w['y'], w['x'])]
-    # 画面の上で重ならないものだけを選ぶ。「多め」は、拡大したときにちょうどよい数
-    q = ppd * 2 ** {'少なめ': -.3, 'ふつう': .3, '多め': 2.5}[NAME_N]
-    kept, out = [], []
+    P = [p for j, top in ((1, 300), (0, 200), (2, 300)) for p in [p for p in P if p[3] == j][:top]]   # 駅を一番先に。多すぎると重くなるので、数に上限を付ける
+    Q = {'少なめ': -.3, 'ふつう': 0, '多め': 1.5}[NAME_N]
+    MOVE = {0: [(0, 0), (0, -20), (0, 20), (0, -38), (0, 38)], 2: [(0, 0), (0, -12), (0, 12)]}
+    kept, out = [], []   # kept: 置いた名前（経度, 緯度, ずらす量, 半分の幅, 出始める拡大率）
+
+    def free(a, b, ox, oy, w, up):
+        q = ppd * 2 ** up
+        return not any(z <= up and abs((b - p) * q + ox - ex) < w + g and abs((o - a) * q / k + oy - ey) < 18 for p, o, ex, ey, g, z in kept)
+
     for n, a, b, kind in P:
-        u, v = b * q, -a * q / k + (-16 if kind == 1 else 0)
-        w = 6.5 * len(n) + 5
-        if any(abs(u - p) < w + g and abs(v - o) < 19 for p, o, g in kept):
-            continue
-        kept.append((u, v, w))
-        out.append((n, a, b, kind))
-        if len(out) >= 400:
-            break
+        w = 6.5 * len(n) + 4
+        at = MOVE.get(kind) or [(0, -16), (0, 16), (w + 7, 0), (-w - 7, 0)]
+        # 今の広さで置けなければ、置ける所まで拡大してみる
+        steps = [Q] if NAME_N == '少なめ' else np.arange(Q, max(Q, 17 - view.zoom) + .5, .5)
+        hit = next(((float(up), m) for up in steps for m in at if free(a, b, *m, w, up)), None)
+        if hit:
+            up, (ox, oy) = hit
+            kept.append((b, a, ox, oy, w, up))
+            size = (15, 13, 12)[kind]
+            # 大きさをメートルで決めると、引いたときは小さく、拡大すると大きくなる
+            far = max(up, 0) if up > Q else 0
+            out.append((n, a, b, kind, [ox, oy], size * 78271.5 * k / 2 ** (view.zoom + far) if far else 1e6))
     L = []
-    for kind, (color, size, up) in enumerate([([20, 50, 100], 15, 0), ([170, 30, 25], 13, -16), ([60, 70, 80], 12, 0)]):
-        d = pd.DataFrame([(n, a, b) for n, a, b, j in out if j == kind], columns=['t', 'la', 'lo'])
+    for kind, (color, size) in enumerate([([20, 50, 100], 15), ([170, 30, 25], 13), ([60, 70, 80], 12)]):
+        d = pd.DataFrame([(n, a, b, o, m) for n, a, b, j, o, m in out if j == kind], columns=['t', 'la', 'lo', 'o', 'm'])
         if len(d):
-            L.append(pdk.Layer('TextLayer', d, get_position='[lo, la]', get_text='t', get_size=size, get_color=color, background=True, get_background_color=[255, 255, 255, 205], get_pixel_offset=[0, up], character_set=pdk.types.String('auto')))   # auto が無いと、漢字が消える
+            L.append(pdk.Layer('TextLayer', d, get_position='[lo, la]', get_text='t', get_size='m', size_units=pdk.types.String('meters'), size_max_pixels=size, get_color=color,
+                               background=True, get_background_color=[255, 255, 255, 205], get_pixel_offset='o', character_set=pdk.types.String('auto')))   # auto が無いと、漢字が消える
     return L
 
 
@@ -2852,7 +2864,7 @@ TROUBLE = '''**地図が出ない・点がない**
 
 **自動で読み込めない**: 公式サイトが混んでいるか、場所が変わっています。公式のページからダウンロードして「ファイルを選ぶ」で使えます。zipをアプリと同じ場所の data フォルダに置くと、次からはそこから読みます
 
-**どこの場所か分かりにくい**: 「地図に出す名前」で、駅名・市区町村名・町名を選べます。メッシュの表にも「場所」と「近い駅」が付きます。名前が重なるときは「名前の数」を「少なめ」に、拡大して見るときは「多め」にします
+**どこの場所か分かりにくい**: 「地図に出す名前」で、駅名・市区町村名・町名を選べます。メッシュの表にも「場所」と「近い駅」が付きます。小さく出ている名前は、地図を拡大すると読めます。すっきりさせたいときは「名前の数」を「少なめ」にします
 
 **住所しかない**: 「住所から位置」で、緯度・経度の列を付けられます
 
@@ -3362,7 +3374,7 @@ S.box = [float(np.quantile(v[_k], q)) for v in (LA, LO) for q in (.005, .995)] i
 BG = st.selectbox('地図の背景', MAPS, index=MAPS.index(MAP_STYLE) if MAP_STYLE in MAPS else 0)
 _a, _b = st.columns([2, 1])
 NAMES = _a.multiselect('地図に出す名前', ['駅名', '市区町村名', '町名'], default=[n for n in MAP_NAMES or [] if n in ('駅名', '市区町村名', '町名')], key='names', help='メッシュの表にも、「場所」（市区町村と町名）と「近い駅」が付きます')
-NAME_N = _b.selectbox('名前の数', ['少なめ', 'ふつう', '多め'], index=1, key='name_n', help='「多め」は、地図を拡大して見るとき用です。拡大する前は、名前が重なります')
+NAME_N = _b.selectbox('名前の数', ['少なめ', 'ふつう', '多め'], index=1, key='name_n', help='「ふつう」と「多め」は、入りきらない名前を小さく出します（地図を拡大すると読めます）。「少なめ」は、重ならない名前だけです')
 if S.get('msg'):
     st.success(S.pop('msg'))
 if S.history and st.button(f'↩️ 1つ前に戻す（{S.history[-1][0]}）'):
