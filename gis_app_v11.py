@@ -1,5 +1,7 @@
-# GIS（地図）分析アプリ v17（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v19（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v19: 「地域バブル」を「地域マップ」に変え、塗り分け（コロプレス図）を追加。人口10万人あたり・1km²あたり・別の列で割った値にも直せる
+#   v18: 「密集エリア」で、業種（種類）を選んでかたまりを作れるように。業種ごとに別々に作ることもできる。かたまりの表に業種の内訳を付けた
 #   v17: 「地域バブル」を追加。都道府県・市区町村ごとの数値を、丸の大きさで地図に出す（緯度・経度の無い表でもよい）。数値の貼り付けにも対応
 #   v16: 地図で一部の駅名が出なかったのを直した（駅を一番先に置き、重なる名前は位置をずらす。入らない名前は小さく出て、拡大すると大きくなる）
 #   v15: 地図に、駅名・市区町村名・町名を選んで出せるように。メッシュの表に「場所」「近い駅」を付けた
@@ -84,6 +86,10 @@ URL_BUS = 'https://nlftp.mlit.go.jp/ksj/gml/data/P11/P11-22/P11-22_{pref}_GML.zi
 
 # 町名の読み込み先（Geolonia 住所データ。{pref} と {city} は自動で置きかわる）。空のとき: 町名は出ない
 URL_TOWN = 'https://geolonia.github.io/japanese-addresses/api/ja/{pref}/{city}.json'
+
+# 市区町村の境界の読み込み先（国土数値情報を軽くしたデータ。{code} は県の番号に自動で置きかわる）。空のとき: 市区町村の塗り分けは使えない
+URL_CITY = 'https://raw.githubusercontent.com/smartnews-smri/japan-topography/main/data/municipality/geojson/s0010/N03-21_{code}_210101.json'
+URL_CITY_ALL = 'https://raw.githubusercontent.com/smartnews-smri/japan-topography/main/data/municipality/geojson/s0001/N03-21_210101.json'   # 県が9つ以上のときに使う、もっと粗い全国のデータ
 
 BLUE, ORANGE = '#2F6FB5', '#D9822B'
 st.set_page_config(page_title=APP_TITLE or 'app', page_icon='🗺️', layout='wide', initial_sidebar_state='collapsed')
@@ -1091,7 +1097,10 @@ def cities():
         p = zlib.decompress(base64.b85decode(CITY_Z)).decode().split('|')
         pref = [n for w in p[0].split(',') for n in [w.split(':')[0]] * int(w.split(':')[1])]
         y, x, a, b, c, e = [np.array(v.split(','), int) / 200 for v in p[2:]]
-        S.city_t = pd.DataFrame({'pref': pref, 'city': p[1].split(','), 'y': y, 'x': x, 'y0': y - a, 'y1': y + b, 'x0': x - c, 'x1': x + e})
+        t = pd.DataFrame({'pref': pref, 'city': p[1].split(','), 'y': y, 'x': x, 'y0': y - a, 'y1': y + b, 'x0': x - c, 'x1': x + e})
+        # 元のデータに無い2つの町村を足す
+        add = pd.DataFrame([['東京都', '利島村', 34.523, 139.279, 34.51, 34.533, 139.267, 139.294], ['熊本県', '球磨郡湯前町', 32.272, 131.012, 32.229, 32.32, 130.963, 131.055]], columns=t.columns)
+        S.city_t = pd.concat([t, add], ignore_index=True)
     return S.city_t
 
 
@@ -1180,7 +1189,7 @@ def name_layers(view, height, own=None):
     dx, dy = 650 / ppd, (height / 2 + 150) / ppd * k
     y0, y1, x0, x1 = view.latitude - dy, view.latitude + dy, view.longitude - dx, view.longitude + dx
     P, rad = [], {}
-    if own is not None:   # 地域バブルの名前（文字, 緯度, 経度, 丸の半径）
+    if own is not None:   # 地域マップの名前（文字, 緯度, 経度, 丸の半径）
         P = [(t, a, b, 3) for t, a, b, _ in own if y0 < a < y1 and x0 < b < x1]
         rad = {(a, b): z for _, a, b, z in own}
     if own is None and '市区町村名' in NAMES:
@@ -1233,10 +1242,10 @@ def name_layers(view, height, own=None):
     return L
 
 
-def draw(layers, la, lo, height=480, own=None):
+def draw(layers, la, lo, height=480, own=None, pad=1):
     la, lo = np.asarray(la)[np.isfinite(la)], np.asarray(lo)[np.isfinite(lo)]
     a, b, c, d = np.quantile(la, .01), np.quantile(la, .99), np.quantile(lo, .01), np.quantile(lo, .99)
-    span = max((b - a) * 1.3 * 480 / max(height, 480), (d - c) * (1 if own is None else 1.3), .003)
+    span = max((b - a) * 1.3 * 480 / max(height, 480), (d - c) * pad, .003)
     view = pdk.ViewState(latitude=float((a + b) / 2), longitude=float((c + d) / 2), zoom=float(np.clip(np.log2(230 / span), 3, 16)))
     layers = list(layers) + name_layers(view, height, own)
     st.pydeck_chart(pdk.Deck(layers, initial_view_state=view, map_style=map_style(BG), tooltip={'text': '{tip}'}), height=height)
@@ -2800,30 +2809,82 @@ def page_poly(df, la, lo):
 # ---------- 6. 密集エリア ----------
 def page_dense(df, la, lo):
     from sklearn.cluster import DBSCAN
+    word = lambda c: bool(re.search('業種|種類|分類|業態|ジャンル|カテゴリ|category|^type$|^kind$', str(c), re.I))
+    text = [c for c in df if not pt.is_numeric_dtype(df[c]) and not is_date_like(df[c]) and 2 <= df[c].nunique() <= (500 if word(c) else MAX_CATS)]
+    text.sort(key=lambda c: next((i for i, w in enumerate(('業種', '種類')) if str(c) == w), 2 if word(c) else 3))
+    kind, use, apart = None, [], False
+    if text:
+        kind = st.selectbox('業種の列', ['（使わない）'] + text, index=1 if word(text[0]) else 0, key=f'dense:c{S.get("load_no", 0)}')
+        kind = kind if kind in df else None
+    if kind:
+        K = df[kind].astype('string').str.strip()
+        cnt = K[np.isfinite(la) & np.isfinite(lo)].value_counts()
+        cnt = cnt[cnt.index != '']
+        use = st.multiselect(f'かたまりを作る{kind}（空なら全部）', list(cnt.index), format_func=lambda v: f'{v}（{cnt.get(v, 0):,}）', key=f'dense:v{kind}{S.get("load_no", 0)}')
+        if len(use) != 1:
+            apart = st.radio('作り方', ['まとめて', '別々に'], format_func=lambda v: {'まとめて': '選んだものをまとめて', '別々に': f'{kind}ごとに別々に'}[v], horizontal=True, key='dense:how',
+                             help='まとめて: ちがう業種の店も、近ければ1つのかたまりになります。別々に: 「カフェ1」「カフェ2」のように、業種ごとに作ります') == '別々に'
     st.caption('近くに固まっている点を見つけて、かたまりごとに番号を付けます（DBSCAN）。')
     a, b = st.columns(2)
     r = a.number_input('となりとみなす距離（m）', 10, 50000, 300, 50)
-    n = b.number_input('かたまりとみなす最少の数', 2, 1000, 10)
-    ok = np.flatnonzero(np.isfinite(la) & np.isfinite(lo))
-    need(len(ok) <= 50000, 'この処理は5万件までです。前もって件数をしぼってください')
-    lab = DBSCAN(eps=r / R, min_samples=int(n), metric='haversine', algorithm='ball_tree').fit_predict(np.radians(np.c_[la[ok], lo[ok]]))
-    big = pd.Series(lab[lab >= 0]).value_counts().index
-    m = {c: i + 1 for i, c in enumerate(big)}   # 大きい順に 1, 2, 3 …
-    g = pd.Series(pd.NA, index=df.index, dtype='Int64')
-    g.iloc[ok] = [m.get(c, 0) for c in lab]
-    metrics([('かたまりの数', len(m)), ('かたまりに入った行', f'{int((g > 0).sum()):,}'), ('ばらばらの行', f'{int((g == 0).sum()):,}')])
-    if not m:
-        st.warning('かたまりが見つかりません。距離を大きくするか、最少の数を小さくしてください。')
-    col = [PAL[(int(x) - 1) % 8] if pd.notna(x) and x > 0 else [190, 190, 190] for x in g]
-    draw([points(la, lo, col, [f'かたまり: {x}' if pd.notna(x) and x else 'ばらばら' for x in g])], la, lo)
-    if m:
-        d = df.assign(かたまり=g, _a=la, _o=lo)[(g > 0).fillna(False)]
+    n = b.number_input('かたまりとみなす最少の数', 2, 1000, 5 if use or apart else 10, key=f'dense:n{bool(use or apart)}')
+    on = np.isfinite(la) & np.isfinite(lo)
+    if use:
+        on &= K.isin(use).fillna(False).to_numpy(bool)
+    need(on.sum() <= 50000, 'この処理は5万件までです。前もって件数をしぼってください')
+    need(on.any(), '使える行がありません。')
+    big = lambda ok: pd.Series(DBSCAN(eps=r / R, min_samples=int(n), metric='haversine', algorithm='ball_tree').fit_predict(np.radians(np.c_[la[ok], lo[ok]])), index=ok)
+    order = lambda q: {c: i + 1 for i, c in enumerate(q[q >= 0].value_counts().index)}   # 大きい順に 1, 2, 3 …
+    if apart:
+        g = pd.Series(pd.NA, index=df.index, dtype='string')
+        who = [v for v in cnt.index if v in use or not use]
+        for v in who:
+            ok = np.flatnonzero(on & (K == v).fillna(False).to_numpy(bool))
+            q = big(ok)
+            m = order(q)
+            g.iloc[ok] = [f'{v}{" " if v[-1:].isdigit() else ""}{m[c]}' if c in m else 'ばらばら' for c in q]
+        inside = (g.notna() & (g != 'ばらばら')).to_numpy(bool)
+        tone = {v: PAL[i % 8] for i, v in enumerate(who)}
+        col = [tone[k] if z else [190, 190, 190] for k, z in zip(K[on], inside[on])]
+    else:
+        ok = np.flatnonzero(on)
+        q = big(ok)
+        m = order(q)
+        g = pd.Series(pd.NA, index=df.index, dtype='Int64')
+        g.iloc[ok] = [m.get(c, 0) for c in q]
+        inside = (g > 0).fillna(False).to_numpy(bool)
+        col = [PAL[(int(x) - 1) % 8] if x > 0 else [190, 190, 190] for x in g[on]]
+    metrics([('かたまりの数', g[inside].nunique()), ('かたまりに入った行', f'{int(inside.sum()):,}'), ('ばらばらの行', f'{int((on & ~inside).sum()):,}')])
+    if not inside.any():
+        st.warning('かたまりが見つかりません。距離を大きくするか、最少の数を小さくしてください。業種をしぼると店が減るので、最少の数も小さめ（3〜5）が向いています。')
+    name = next((c for c in df if str(c) in ('店名', '名前', '名称', '施設名')), None)
+    lines = [f'かたまり: {x}' if z else 'ばらばら' for x, z in zip(g[on], inside[on])]
+    for c in (kind, name):
+        if c:
+            lines = [f'{t}\n{c}: {"-" if pd.isna(v) else v}' for t, v in zip(lines, df[c][on])]
+    z = inside[on]   # 灰色の点を先に描いて、かたまりの点を上に出す
+    part = lambda w: points(la[on][w], lo[on][w], [c for c, k in zip(col, w) if k], [t for t, k in zip(lines, w) if k])
+    draw([part(w) for w in (~z, z) if w.any()], la[on], lo[on])
+    if apart:
+        legend([(tone[v], v) for v in who if inside[(K == v).fillna(False).to_numpy(bool)].any()][:12] + [([190, 190, 190], 'ばらばら')], kind)
+        none = [v for v in who if not inside[(K == v).fillna(False).to_numpy(bool)].any()]
+        if none and inside.any():
+            st.caption(f'かたまりが無かった{kind}: {"、".join(none[:10])}{f" など{len(none)}種類" if len(none) > 10 else ""}')
+    if inside.any():
+        d = df.assign(かたまり=g, _a=la, _o=lo)[inside]
         k = d.groupby('かたまり')
         t = pd.DataFrame({'件数': k.size(), '中心の緯度': k['_a'].mean().round(6), '中心の経度': k['_o'].mean().round(6)})
+        if apart:
+            t.insert(0, kind if kind != '件数' else '業種', K[inside].groupby(g[inside]).first())
+        elif kind and len(use) != 1:   # 例: カフェ 12・スーパー 5
+            t.insert(1, '内訳', K[inside].fillna('（空）').groupby(g[inside]).agg(lambda x: '・'.join(f'{a} {b}' for a, b in x.value_counts().head(5).items()) + (' ほか' if x.nunique() > 5 else '')))
         for c in [c for c in cols_of(df)[0] if c not in ('緯度', '経度')][:4]:
             t[f'{c}（平均）'] = k[c].mean().round(2)
-        show(with_place(t.reset_index(), t['中心の緯度'], t['中心の経度']), hide_index=True)
-        st.caption('かたまりが1つにつながりすぎるときは、距離を小さくしてください。色は8色をくり返しています。')
+        t = t.sort_values('件数', ascending=False, kind='stable') if apart else t
+        t = with_place(t.reset_index(), t['中心の緯度'], t['中心の経度'])
+        show(t, hide_index=True)
+        download(t, 'clusters.csv', 'かたまりの表をCSVで保存')
+        st.caption('かたまりが1つにつながりすぎるときは、距離を小さくしてください。' + ('' if apart and len(who) <= 8 else '色は8色をくり返しています。'))
     add_cols(df, pd.DataFrame({'かたまり番号': g}), '密集エリア')
 
 
@@ -2852,6 +2913,7 @@ START = '''**この順番で使います**
 | この店の1km以内は？ | 商圏 |
 | 市区町村別に数えたい | 区域ごと |
 | どこに固まっている？ | 密集エリア |
+| 県や市ごとの数値を、丸や塗り分けで出したい | 地域マップ |
 
 **使えるデータ**
 - 緯度・経度の列があるCSV・Excel
@@ -2886,14 +2948,14 @@ TROUBLE = '''**地図が出ない・点がない**
 
 **会社のデータ**: インターネットに公開した版では、選んだファイルが外部のサーバーに送られます。顧客の住所などは入れないでください
 '''
-# ---------- 地域バブル（都道府県・市区町村ごとの数値） ----------
+# ---------- 地域マップ（都道府県・市区町村ごとの数値） ----------
 AREA = {'北海道・東北': range(0, 7), '関東': range(7, 14), '中部': range(14, 23), '近畿（三重を含む）': range(23, 30), '中国・四国': range(30, 39), '九州・沖縄': range(39, 47)}
 ROMAN = 'hokkaido aomori iwate miyagi akita yamagata fukushima ibaraki tochigi gunma saitama chiba tokyo kanagawa niigata toyama ishikawa fukui yamanashi nagano gifu shizuoka aichi mie shiga kyoto osaka hyogo nara wakayama tottori shimane okayama hiroshima yamaguchi tokushima kagawa ehime kochi fukuoka saga nagasaki kumamoto oita miyazaki kagoshima okinawa'.split()
 
 
 def plain(t):
     """名前の書き方のちがい（全角・空白・頭の番号や郵便番号・ヶとケ）をなくす"""
-    t = re.sub(r'\s', '', unicodedata.normalize('NFKC', str(t))).replace('ヶ', 'ケ')
+    t = re.sub(r'\s', '', unicodedata.normalize('NFKC', str(t))).replace('ヶ', 'ケ').replace('檮', '梼')
     return re.sub(r'^[〒\d\-_:.]+(?=\D)', '', t)
 
 
@@ -3011,7 +3073,7 @@ def paste_table(text):
 
 
 def only_region(df):
-    """位置の列が無く、都道府県か市区町村の名前がある表か（あれば、最初から地域バブルを開く）"""
+    """位置の列が無く、都道府県か市区町村の名前がある表か（あれば、最初から地域マップを開く）"""
     if (guess(df, ['緯度', 'latitude', 'lat', 'y'], 20, 47) and guess(df, ['経度', 'longitude', 'lon', 'lng', 'x'], 120, 155)) or any(mesh_level(df[c]) for c in df):
         return False
     return any(region_cols(df))
@@ -3023,6 +3085,65 @@ def sample_pref():
     n = (r.gamma(3, 6, 47) + c * r.uniform(.3, 1.2, 47)).round().astype(int)
     n = (n * [{'東京都': 9, '神奈川県': 6, '大阪府': 4, '愛知県': 3, '埼玉県': 2, '千葉県': 2, '兵庫県': 3, '福岡県': 2}.get(p, .7) for p in PREF_NAME]).astype(int)
     return pd.DataFrame({'都道府県': PREF_NAME, '応募数': (n * r.uniform(8, 20, 47)).round().astype(int), '求人数': n, '前の月との差': r.normal(0, 25, 47).round().astype(int)})
+
+
+# 2020年国勢調査の人口（総務省統計局）と、おおよその面積 km²（北海道から沖縄県の順）
+POP = [5224614, 1237984, 1210534, 2301996, 959502, 1068027, 1833152, 2867009, 1933146, 1939110, 7344765, 6284480, 14047594, 9237337, 2201272, 1034814, 1132526, 766863, 809974, 2048011, 1978742, 3633202, 7542415, 1770254,
+       1413610, 2578087, 8837685, 5465002, 1324473, 922584, 553407, 671126, 1888432, 2799702, 1342059, 719559, 950244, 1334841, 691527, 5135214, 811442, 1312317, 1738301, 1123852, 1069576, 1588256, 1467480]
+KM2 = [83409, 9642, 15270, 7273, 11635, 9327, 13783, 6096, 6408, 6362, 3797, 5158, 2188, 2417, 12578, 4255, 4185, 4190, 4471, 13555, 10621, 7769, 5172, 5775,
+       4017, 4610, 1907, 8398, 3691, 4718, 3507, 6703, 7112, 8473, 6105, 4145, 1870, 5664, 7099, 4984, 2441, 4118, 7403, 6336, 7732, 9172, 2269]
+
+
+def pref_shapes():
+    """都道府県の形（アプリの中に入れてある）"""
+    import shapely
+    if 'pref_g' not in S:
+        out = []
+        for a in zlib.decompress(base64.b85decode(PREF_Z)).decode().split('|'):
+            out.append(shapely.multipolygons([shapely.Polygon(np.array(q.split(), int).reshape(-1, 2).cumsum(0) / 500) for q in a.split(';')]))
+        S.pref_g = out
+    return S.pref_g
+
+
+@st.cache_data(ttl=7 * 24 * 3600, max_entries=20, show_spinner='市区町村の境界を読み込んでいます…')
+def city_shapes(ps):
+    """県の番号 → {(県の番号, 市区町村名): 形}"""
+    import shapely
+    with ThreadPoolExecutor(6) as ex:
+        raw = list(ex.map(fetch.__wrapped__, [URL_CITY.format(code=f'{p + 1:02}') for p in ps] if len(ps) <= 8 else [URL_CITY_ALL]))
+    out = {}
+    for t in raw:
+        for f in json.loads(t)['features']:
+            q = f['properties']
+            a, b, c = q.get('N03_001'), q.get('N03_003') or '', q.get('N03_004') or ''
+            if a in PREF_NAME and c and f['geometry'] and PREF_NAME.index(a) in ps and c != '所属未定地':
+                k = (PREF_NAME.index(a), (b if b != c and b[-1:] in ('市', '郡') else '') + c)
+                g = shapely.make_valid(shapely.geometry.shape(f['geometry']))
+                out[k] = out[k].union(g) if k in out else g
+    return out
+
+
+def km2(gs):
+    """形 → おおよその面積（km²）"""
+    import geopandas as gpd
+    return (gpd.GeoSeries(gs, crs=4326).to_crs('+proj=laea +lat_0=36 +lon_0=138 +datum=WGS84 +units=m').area / 1e6).to_numpy()
+
+
+def tint(v, how):
+    """塗り分けの色と凡例。プラスとマイナスがあるときは、0を境に青とオレンジに分ける"""
+    s = pd.Series(v, dtype=float)
+    k = s.dropna()
+    if (k < 0).any() and (k > 0).any():
+        a = k.abs()
+        q = [a.max() / 3, a.max() * 2 / 3] if how == '同じ幅' else list(a.quantile([1 / 3, 2 / 3]))
+        e = np.array([-a.max(), -q[1], -q[0], 0, q[0], q[1], a.max()])
+        ramp = [[191, 96, 16], [236, 150, 70], [250, 212, 170], RAMP[0], RAMP[2], RAMP[4]]
+    elif how == '同じ幅' and k.nunique() > 1:
+        e, ramp = np.linspace(k.min(), k.max(), 6), RAMP
+    else:
+        return colors_for(s)[0], [i for i in colors_for(s)[1] if i[1] != '欠損']
+    at = np.clip(np.searchsorted(e, s.fillna(0), side='right') - 1, 0, len(ramp) - 1)
+    return [ramp[i] if ok else GRAY for i, ok in zip(at, s.notna())], [(c, f'{short(e[i])}〜{short(e[i + 1])}') for i, c in enumerate(ramp)]
 
 
 def big(v):
@@ -3061,6 +3182,8 @@ def page_bubble(df, la, lo):
     P, C = region_cols(df)
     need(P or C or pos, '都道府県か市区町村の名前の列が見つかりません。「東京都」「東京」「杉並区」のような名前の列がある表を選んでください。「データを選ぶ」の中で、数値を貼り付けることもできます。')
     city = st.radio('まとめる単位', ['都道府県', '市区町村'], index=0 if P or not C else 1, horizontal=True) == '市区町村'
+    look = st.radio('表し方', ['丸（バブル）', '塗り分け（コロプレス）', '両方'], horizontal=True, help='人数や件数は丸、率や「人口あたり」は塗り分けが向いています')
+    fill, ball_ = look[0] != '丸', look[0] != '塗'
     GEO = '（緯度・経度から）'
     hit = C if city else list(dict.fromkeys(P + C))
     rest = [c for c in df if c not in hit and not pt.is_numeric_dtype(df[c])]
@@ -3111,70 +3234,173 @@ def page_bubble(df, la, lo):
             use &= df[fc] == b.selectbox('値', vs, index=len(vs) - 1, format_func=str)
     CNT = '行の数（件数）'
     opts = [c for c in nums if c not in yearly] + [CNT] + [c for c in nums if c in yearly]
-    val = st.selectbox('丸の大きさにする数値', opts, index=opts.index(CNT) if src == GEO else 0)
+    val = st.selectbox('丸の大きさにする数値' if ball_ else '塗り分ける数値', opts, index=opts.index(CNT) if src == GEO else 0, key='bub:val')
     agg = st.radio('同じ場所の行は', ['合計', '平均'], horizontal=True, help='人数や売上は合計、率や単価は平均が向いています') if val != CNT and t[use].duplicated().any() else '合計'
-    cc = st.selectbox('色', ['1色（マイナスはオレンジ）', '丸と同じ数値'] + [c for c in opts if c != val])
+    SAME = '丸と同じ数値'
+    if look == '両方':
+        cc = st.selectbox('塗り分ける数値', [SAME] + [c for c in opts if c != val])
+    else:
+        cc = SAME if fill else st.selectbox('色', ['1色（マイナスはオレンジ）', SAME] + [c for c in opts if c != val])
+    tgt = val if look != '両方' or cc == SAME else cc   # 割合に直す数値
+    per = 'そのまま'
+    if agg == '合計':
+        per = st.selectbox('塗り分けを割合に直す' if look == '両方' else '割合に直す', ['そのまま'] + ([] if city else ['人口10万人あたり']) + ['1km²あたり'] + [f'{c} で割る' for c in opts if c not in (tgt, CNT)],
+                           help='人口は2020年の国勢調査です。「◯◯ で割る」は、その列の合計で割ります（例: 応募数 ÷ 求人数）')
     f = {'合計': lambda g: g.sum(min_count=1), '平均': lambda g: g.mean()}[agg]
     g = t[use].groupby(['_p', '_c'])
     col = lambda c: g.size().astype(float) if c == CNT else f(nums[c][use].groupby([t['_p'][use], t['_c'][use]]))
     d = pd.DataFrame({val: col(val)})
     if cc in opts:
         d[cc] = col(cc)
+    key = d.index.tolist()
+    # 市区町村の形（塗り分けか、面積で割るときだけ読み込む）
+    SH = {}
+    if city and (fill or per == '1km²あたり'):
+        ps = tuple(sorted({p for p, _ in key}))
+        got = soft('市区町村の境界', lambda: city_shapes(ps)) if URL_CITY else None
+        if got:
+            import shapely
+            book = {(p, plain(n)): (n, q) for (p, n), q in got.items()}
+            for p, n in key:
+                if (p, plain(n)) in book:
+                    SH[p, n] = book[p, plain(n)][1]
+                elif n.endswith('市'):   # 「横浜市」は、区の形を全部つなげる
+                    w = [q for (a, m), (_, q) in book.items() if a == p and m.startswith(plain(n)) and m.endswith('区')]
+                    if w:
+                        SH[p, n] = shapely.union_all(w)
+        else:
+            fill = False
+            st.info('市区町村の境界が無いので、丸で出します。')
+    elif not city:
+        SH = {(i, ''): q for i, q in enumerate(pref_shapes())}
+    main = tgt
+    if per != 'そのまま':
+        if per == '人口10万人あたり':
+            low = np.array([POP[p] / 1e5 for p, _ in key])
+        elif per == '1km²あたり':
+            if city:
+                a = dict(zip(SH, km2(list(SH.values())))) if SH else {}
+                low = np.array([a.get(k, np.nan) for k in key])
+            else:
+                low = np.array([KM2[p] for p, _ in key], float)
+        else:
+            low = col(per[:-4]).reindex(d.index).to_numpy(float)
+        main = f'{tgt} ÷ {per[:-4]}' if per.endswith('で割る') else f'{tgt}（{per}）'
+        d[main] = d[tgt].to_numpy(float) / np.where(low > 0, low, np.nan)
+        d[main] = d[main].map(lambda v: float(f'{v:.4g}') if v == v else v)
     d = d.reset_index()
     d.insert(0, '場所', [PREF_NAME[p] + (n and ' ' + n) for p, n in zip(d['_p'], d['_c'])])
+    size = val if look == '両方' else main   # 丸の大きさ
+    lead = main if fill or look != '両方' else val   # 並べ替えの基準
     here = sorted(d['_p'].unique())
     zone = st.selectbox('見る範囲', ['全部'] + [k for k, v in AREA.items() if set(v) & set(here)] + ([PREF_NAME[i] for i in here] if city else []), help='関東のように県が混み合う所は、しぼると見やすくなります')
-    if zone != '全部':
-        d = d[d['_p'].isin(AREA[zone] if zone in AREA else [PREF_NAME.index(zone)])]
-    none = d[d[val].isna()]['場所'].tolist()
-    d = d.dropna(subset=[val])
-    need(len(d) and d[val].abs().max() > 0, '丸にできる数値がありません。別の列を選んでください。')
-    d = d.sort_values(val, key=np.abs, ascending=False).reset_index(drop=True)   # 大きい丸を先に描き、小さい丸を上に重ねる
+    zp = set(range(47)) if zone == '全部' else set(AREA[zone]) if zone in AREA else {PREF_NAME.index(zone)}
+    d = d[d['_p'].isin(zp)]
+    none = d[d[lead].isna()]['場所'].tolist()
+    d = d.dropna(subset=[lead])
+    need(len(d) and d[size].abs().max() > 0, '地図に出せる数値がありません。別の列を選んでください。')
+    d = d.sort_values(size, key=np.abs, ascending=False).reset_index(drop=True)   # 大きい丸を先に描き、小さい丸を上に重ねる
     a, b = st.columns(2)
-    big_r = a.slider('一番大きい丸', 10, 80, 50 if len(d) <= 15 else 28 if len(d) <= 60 else 22, key=f'bub:r{len(d) <= 15}{len(d) <= 60}')
-    lab = b.selectbox('丸に付ける文字', ['名前と数値', '名前', '数値', 'なし'], index=0 if len(d) <= 15 else 1, key=f'bub:l{len(d) <= 15}', help='重なる文字は小さく出します。地図を拡大すると読めます')
-    top = d[val].abs().max()
-    rad = np.maximum(big_r * np.sqrt(d[val].abs() / top), 2)
-    if cc.startswith('1色'):
-        color, leg = [PAL[0] if v >= 0 else PAL[1] for v in d[val]], [(PAL[0], 'プラス'), (PAL[1], 'マイナス')] if (d[val] < 0).any() else []
-    else:
-        color, leg = colors_for(d[val if cc.startswith('丸') else cc])
+    few = len(d) <= 15
+    big_r = a.slider('一番大きい丸', 10, 80, (50 if few else 28 if len(d) <= 60 else 22) // (1 if look != '両方' else 2) + (4 if look == '両方' else 0), key=f'bub:r{few}{len(d) <= 60}{look}') if ball_ or not fill else 0
+    way = a.selectbox('色の分け方', ['同じ数ずつ', '同じ幅'], help='同じ数ずつ: 色ごとの地域の数をそろえます（差が見えやすい）。同じ幅: 数値の幅をそろえます（飛びぬけた所が目立つ）') if fill else ''
+    lab = b.selectbox('地図に付ける文字', ['名前と数値', '名前', '数値', 'なし'], index=0 if few else 1, key=f'bub:l{few}', help='重なる文字は小さく出します。地図を拡大すると読めます')
+    ball_ = ball_ or not fill
+    top = d[size].abs().max()
+    rad = np.maximum(big_r * np.sqrt(d[size].abs().fillna(0) / top), 2) if ball_ else pd.Series(14., index=d.index)
     yx = np.array([where[k] for k in zip(d['_p'], d['_c'])])
     out = d.drop(columns=['_p', '_c'])
-    unit = '' if val == CNT or not t[use].duplicated().any() else f'（{agg}）'
-    out = out.rename(columns={val: val + unit})
-    name = out.columns[1]
-    if (val == CNT or agg == '合計') and (d[val] >= 0).all():
+    unit = '' if not t[use].duplicated().any() else f'（{agg}）'
+    nm = {c: c + unit for c in (val, cc) if c in out and c != CNT}
+    out = out.rename(columns=nm)
+    size_n, lead_n = nm.get(size, size), nm.get(lead, lead)
+    if per == 'そのまま' and (val == CNT or agg == '合計') and (d[val] >= 0).all():
         out['割合(%)'] = (d[val] / d[val].sum() * 100).round(1)
-    m = pd.DataFrame({'la': yx[:, 0], 'lo': yx[:, 1], 'r': rad, 'c': [list(v) for v in color], 'tip': tips(out, list(out.columns))})
+    tip = tips(out, list(out.columns))
+    L, leg, box = [], [], []
+    if fill:
+        colr, leg = tint(d[main], way)
+        look_up = {k: (c, w) for k, c, w in zip(zip(d['_p'], d['_c']), colr, tip)}
+        feats = []
+
+        def put(shape, c, w):
+            feats.append({'type': 'Feature', 'geometry': shape.__geo_interface__, 'properties': {'c': c}, 'tip': w})
+        back = {(p, n): q for (p, n), q in (got or {}).items() if p in set(d['_p'])} if city else {k: q for k, q in SH.items() if k[0] in zp}
+        full = {(p, plain(n)) for p, n in look_up}
+        for (p, n), q in back.items():   # データが無い所は灰色
+            m = re.fullmatch('(.+?市)(.+区)', plain(n))
+            if (p, plain(n)) not in full and not (m and (p, m[1]) in full):
+                put(q, [215, 215, 215], f'{PREF_NAME[p]} {n}\nデータなし')
+        gray = len(feats)
+        for k, (c, w) in look_up.items():
+            if k in SH:
+                put(SH[k], c, w)
+                part = max(getattr(SH[k], 'geoms', [SH[k]]), key=lambda v: v.area)   # 離れた島で地図が広がりすぎないように、一番大きい部分で範囲を決める
+                box.append(part.bounds)
+        L.append(pdk.Layer('GeoJsonLayer', {'type': 'FeatureCollection', 'features': feats}, get_fill_color='properties.c', get_line_color=[255, 255, 255], line_width_min_pixels=1, opacity=.7, pickable=True))
+        leg = leg + ([([215, 215, 215], 'データなし')] if gray else [])
+        lost = [w for w, k in zip(d['場所'], zip(d['_p'], d['_c'])) if k not in SH]
+        if lost:
+            st.caption(f'境界のデータに無くて、塗れない所: {"、".join(lost[:10])}')
+    if ball_:
+        two = (PAL[1], PAL[4]) if fill else (PAL[0], PAL[1])
+        if fill or cc.startswith('1色'):
+            bc = [two[0] if v >= 0 else two[1] for v in d[size]]
+            minus = [(two[0], 'プラスの丸'), (two[1], 'マイナスの丸')] if (d[size] < 0).any() else []
+        else:
+            bc, minus = colors_for(d[main if cc == SAME else cc])
+        m = pd.DataFrame({'la': yx[:, 0], 'lo': yx[:, 1], 'r': rad, 'c': [list(v) for v in bc], 'tip': tip})
+        L.append(pdk.Layer('ScatterplotLayer', m, get_position='[lo, la]', get_radius='r', radius_units="'pixels'", get_fill_color='c', opacity=.7 if fill else .55, pickable=True, stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1))
     short_ = [n if city else (PREF_NAME[p] if p == 0 else PREF_NAME[p][:-1]) for p, n in zip(d['_p'], d['_c'])]
     short_ = [re.sub('^.+?郡(?=.+[町村]$)', '', n) for n in short_]
-    text = {'名前と数値': [f'{n} {big(v)}' for n, v in zip(short_, d[val])], '名前': short_, '数値': [big(v) for v in d[val]]}.get(lab, [])
-    draw([pdk.Layer('ScatterplotLayer', m, get_position='[lo, la]', get_radius='r', radius_units="'pixels'", get_fill_color='c', opacity=.55, pickable=True, stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1)],
-         yx[:, 0], yx[:, 1], 560, own=list(zip(text, m['la'], m['lo'], rad)))
-    ball = lambda k, v: f'<span style="display:inline-flex;align-items:center;gap:6px;margin-right:16px"><span style="display:inline-block;width:{k}px;height:{k}px;border-radius:50%;background:rgba(47,111,181,.55)"></span>{html.escape(big(v))}</span>'
-    st.markdown(f'<div style="font-size:14px">丸の広さが数値の大きさ: {html.escape(name)}<br>{ball(2 * big_r, top)}{ball(big_r, top / 4)}</div>', unsafe_allow_html=True)
-    legend(leg, '' if cc.startswith('1色') else name if cc.startswith('丸') else cc)
+    word = [big(v) if v == v else '-' for v in d[lead]]
+    text = {'名前と数値': [f'{n} {v}' for n, v in zip(short_, word)], '名前': short_, '数値': word}.get(lab, [])
+    if box:
+        x = np.array(box)
+        vy, vx = np.r_[x[:, 1], x[:, 3]], np.r_[x[:, 0], x[:, 2]]
+    else:
+        vy, vx = yx[:, 0], yx[:, 1]
+    if city and len(d) > 20:   # 小笠原のような遠い島は、最初の表示の範囲から外す
+        q = lambda v: np.abs(v - np.median(v)) <= 5 * np.quantile(np.abs(v - np.median(v)), .8) + .05
+        keep = q(vy) & q(vx)
+        vy, vx = vy[keep], vx[keep]
+    draw(L, vy, vx, 560, own=list(zip(text, yx[:, 0], yx[:, 1], rad)), pad=1.1 if box and len(vy) < 60 else 1.35)
+    if fill:
+        legend(leg, main if main == lead_n else lead_n)
+    if ball_:
+        c = PAL[1] if fill else PAL[0]
+        ball = lambda k, v: f'<span style="display:inline-flex;align-items:center;gap:6px;margin-right:16px"><span style="display:inline-block;width:{k}px;height:{k}px;border-radius:50%;background:rgba({c[0]},{c[1]},{c[2]},.6)"></span>{html.escape(big(v))}</span>'
+        st.markdown(f'<div style="font-size:14px">丸の広さが数値の大きさ: {html.escape(size_n)}<br>{ball(2 * big_r, top)}{ball(big_r, top / 4)}</div>', unsafe_allow_html=True)
+        legend(minus, '' if fill or cc.startswith('1色') else size_n if cc == SAME else nm.get(cc, cc))
+    if fill:
+        st.caption('境界: [国土数値情報（行政区域データ）](https://nlftp.mlit.go.jp/ksj/)（国土交通省、2021年）を加工。形は粗くしてあり、小さい島は省いています。')
+        if per == 'そのまま' and agg == '合計' and not (d[main] < 0).any():
+            st.caption('人数や件数をそのまま塗ると、人口の多い所や面積の広い所が目立ちます。くらべるときは「割合に直す」が向いています。')
+    if per == '人口10万人あたり':
+        st.caption('人口: 2020年国勢調査（総務省統計局）。')
+    if per == '1km²あたり':
+        st.caption('面積は、境界の形から計算したおおよその値です。')
     if how:
         st.caption(how)
-    st.caption(f'丸の位置は、{"市区町村" if city else "都道府県"}のだいたいの真ん中です。県庁や役所の場所ではありません。')
+    if ball_:
+        st.caption(f'丸の位置は、{"市区町村" if city else "都道府県"}のだいたいの真ん中です。県庁や役所の場所ではありません。')
     if bad:
         st.caption(f'場所が分からず、使っていない名前: {"、".join(bad[:8])}{f" など{len(bad)}個" if len(bad) > 8 else ""}')
     if none:
-        st.caption(f'数値が空の所: {"、".join(none[:10])}{f" など{len(none)}か所" if len(none) > 10 else ""}')
+        st.caption(f'数値が出せない所: {"、".join(none[:10])}{f" など{len(none)}か所" if len(none) > 10 else ""}')
     lack = [p for i, p in enumerate(PREF_NAME) if i not in here]
     if not city and zone == '全部' and 0 < len(lack) <= 20:
         st.caption(f'表に無い県: {"、".join(lack)}')
-    st.subheader('多い順')
-    rank = out.sort_values(name, ascending=False).reset_index(drop=True)
-    rank.insert(0, '順位', rank[name].rank(ascending=False, method='min').astype(int))
+    st.subheader('多い順' if main == tgt else '高い順')
+    rank = out.sort_values(lead_n, ascending=False).reset_index(drop=True)
+    rank.insert(0, '順位', rank[lead_n].rank(ascending=False, method='min').astype(int))
     show(rank, hide_index=True)
-    download(rank, 'area_bubble.csv')
+    download(rank, 'area_map.csv')
 
 
 HELP = {
-'地域バブル': '''
-**できること**: 都道府県や市区町村ごとの数値を、丸の大きさで地図に出します。緯度・経度の無い表でも使えます。
+'地域マップ': '''
+**できること**: 都道府県や市区町村ごとの数値を、丸の大きさ（バブル）か、地域の塗り分け（コロプレス図）で地図に出します。緯度・経度の無い表でも使えます。
 
 **使える表**
 - 「東京都」「東京」「13 東京都」「Tokyo」のような県の名前と、数値の列がある表
@@ -3184,15 +3410,21 @@ HELP = {
 
 **手順**
 1. 「まとめる単位」で、都道府県か市区町村を選ぶ
-2. 「丸の大きさにする数値」を選ぶ
-3. 色で別の数値も見たいときは「色」で列を選ぶ（例: 大きさ＝応募数、色＝求人数）
-4. 「丸に付ける文字」で、名前や数値を出す（丸を押すと、いつでも数値が見られます）
-5. 県が混み合う所は、「見る範囲」で関東などにしぼるか、地図を拡大する
+2. 「表し方」を選ぶ
+   - **丸**: 人数・件数・売上など、量を見るとき
+   - **塗り分け**: 率や「人口あたり」など、割合をくらべるとき
+   - **両方**: 丸で量、塗り分けで率を、いっしょに見るとき
+3. 出したい数値を選ぶ
+4. 地域の大きさをそろえてくらべるなら「割合に直す」を選ぶ（人口10万人あたり・1km²あたり・別の列で割る）
+5. 「地図に付ける文字」で、名前や数値を出す（地域や丸を押すと、いつでも数値が見られます）
+6. 県が混み合う所は、「見る範囲」で関東などにしぼるか、地図を拡大する
 
 **注意**
 - 年ごとの行がある表は「しぼる列」で1つの年を選びます。しぼらないと、全部の年を足します
 - 率や平均の列は、「同じ場所の行は」を「平均」にします（件数の重みは付けません）
-- 人口の多い県は、たいていの数値が大きくなります。比べるときは、人口あたりの数値も見ます
+- 人口の多い県は、たいていの数値が大きくなります。くらべるときは「人口10万人あたり」も見ます（2020年国勢調査の人口。市区町村には無いので、人口の列がある表で「◯◯ で割る」を使います）
+- 塗り分けの灰色は、データが無い所です
+- 市区町村の境界は2021年1月のものです。その後に区や市が変わった所は、塗れないことがあります
 - 「合計」「全国」の行は、自動で外れます
 ''',
 'データの中身': '''
@@ -3380,9 +3612,15 @@ HELP = {
 **できること**: 点が固まっている場所を自動で見つけ、番号を付けます。
 
 **手順**
-1. 「となりとみなす距離」を決める（街なかなら200〜500m）
-2. 「かたまりとみなす最少の数」を決める
-3. 地図を見ながら、2つの数字を調整する
+1. 「かたまりを作る業種」を選ぶ（空なら全部。いくつでも選べる）
+2. 2つ以上なら「作り方」を選ぶ
+   - **まとめて**: ちがう業種の店も、近ければ1つのかたまりになる（飲食街を探すときなど）
+   - **別々に**: 「カフェ1」「ラーメン1」のように、業種ごとに作る（どの業種がどこに固まるかを比べるとき）
+3. 「となりとみなす距離」を決める（街なかなら200〜500m）
+4. 「かたまりとみなす最少の数」を決める（業種をしぼったときは最初は5。3〜5が目安）
+5. 地図を見ながら、2つの数字を調整する
+
+業種の列は「業種」「種類」などの名前から自動で選びます。ちがうときは「業種の列」で選び直します。
 
 **調整のしかた**
 - 全体が1つにつながる → 距離を小さくする
@@ -3408,6 +3646,279 @@ def title_bar():
 
 
 # 全国の市区町村の位置（Geolonia 住所データ CC BY 4.0 から作った表を、小さくまとめたもの。さわらない）
+PREF_Z = (
+    'c-q{(S*|6!t|T}WpMV3Rdf`m%4!*XFW=5{apDduh3YB$VoQS<w<1Uv-qcyAax}IvKtmhq1e_pd^et+E0+wXrrR-Sh~fB$p7f0>Vce><OnU-<ir=iT4`eQkYzw)6e`Ykz;&{{ByY>ixU({nWXCf4+Yi'
+    '-%r)=UH<-L)!%h}uk-g?wS2Es=Y8|}{ab(je#V}^e`t@5=YEX!{pmb*|8KqjSpVMc@8|aYOY?Wy&-Y91`|rQ6bHAwJ)7S48mcO)pANqT%??3*2ZQd_mzmGk?|NcJ8_n+<ifBpNh`dyRn($w#j$9;q9'
+    'Uv%Fq`F*o?ugU$s%|B0V-`Dwj@$XChy~X#1{b&5GPyF+J<9i9l{rm5W|GoPCr1%PdSL(jr_YLdc`+k>h-)~gEfBE~=e|Pxr`j77?zstP8cU<2Ww|jjnzUO(``F^$DKX&})^h^GJzd8J})bH=_hq<5g'
+    '+<U+8W&Qgt|8Rd-<nPz+digHcxL2<}-;%mlxZ7PC>-$#UD}2|X-T!mH{l=GH->30~*!}13wQl!jEx(uFr7r$??B0>Pvc5mA`>yw0`dzm3dm;a^jz#5n`P?P#Km9G}Z}A?!mA`>4zuWJ^Lb^-9Di%%0'
+    'ANT!%hFj%t>ualj|6BYb`YZTqx);yi`o3Q?uAPog+V8Inti=12{QbcFf*V)s-tpI$;QhDzQr`n+-=g^Yg5P5|?<)CLXZ2-wm&m#w?_1ONy3X&Bx}W>Il!k}?dmz6T;6wB+gZtsXM{j<&skQHa>)&O&'
+    'fAc*L^IIw3f39!Qk8g#Z?}z%n3+#TfdprLA_3wxOUg7V9w!4PwcPahaeV^RE_paX}Y~O}azi06&_yT|bJHBsZ*p1Fz<LOo(zwX^1g8K{iwajoc>h}fx!NCn`xW(=J@b6vn#V_mKbNpuEaUA!-`!3P_'
+    '&UU}reT{;p@M2HI62gjk{SFlDq~GVfTSUD(lYjKT|1Hnml=+-~w`uqe`rWg8XU2D@zURL@_gV0r*0+druf@8H_^n(z&3|z{<Np8tr~9#&|B^56dv*4A4;TLKd*6O9_;)e+W&Hcxi-K?e{mA<*G~aXH'
+    'de`1vX4T)yukO=*clvJd_toxQ@<n>Tfqnmdx5>N3l<()iPjf%M`QtI}9X7uQ_g2^Yx8vTe66ecn*uVWm8-7I9`y<;=v%A~ketj?G8?x^Keh>XMZ1M+vXStWam*agA-=+P@_HFIkjqg+CkFtH|(mgos'
+    'uFcwgpJ@+n+_)FVH?-<ckMB?4D)n_`1Lx4b&$e$OcU9cgUwN4LK~((*zEALM?8~oli?Vz9{Y1ZeNxQ%FZF6_u>785j-NE<$cK1Vfe1pIHSp6`&w`cl|YuNk0t8(tC^z9yYpAVaUO5asr{%1ewxlP{d'
+    ')cw4_$CGV;*>NA{bJy*?yMA5oYW0V``q$jgz1>)%-y`o&;`CeU2h{dk-0t6%`&WL)c;^j^px<Bbe5gC0W7~S|>3?cCA^n=$Euikd`P$J!8UBxhCDi?8tS&!p`~~is!2hf9e=2_I?@#A0O)sGC|Mq(U'
+    '>>hj7|6IMU88~$AGkLGjx%=($Wz%B!d9mzXFZ;gtt9QGq)t4!rh3~CzE!XdX)aKnU{1iNQjWxqc_&%%uka^AI`;8ykwPEp^p*Zw&(N8IxI`ZyT|GmPuRK`8Sy~^=w#QYTpx7>n9vtrxEM(3M@Ri3$i'
+    'y88e6$42?ry}rHMfi<s&i$9+mzqb5L_D6I0n&%ZaKV}ZgY%hK8vg=->H2-MbcLo2od)D1;>~1@@{fRI4gMG(tzu&zc|AM}anLnCXWcOm)cOri;vRL5^RN4(YlRp|LL;C$Ie_-zBQc!(j|D0IY6aRHT'
+    '_=_XPFV5XK`AFTbGx)1sZM+qQf7KD<FW~#G-QDXx^!W04hlU5F;6<vQIX($^`QpoI-mBBcy;dEYkzcD?qs;aavhMq#?gMd8rMKN(6-Q^?I6J=oxBc16|8B?s5B|pZ{p<bf#ZQV4>3hztF8mkL6KxN#'
+    'do{l1cdze{R)5~Nb_0JKzlDCw{6WQjclfi|XS6vT-@32^7Cz=*8G@hV?uUH~+d$=kmp_I7f^Uvn-GTqs{SckYV524K-nV$W<h`Tm4X~dYPtxN1;K9-PHt$>-ch}0}{O*Fw_iwbL`u{g?!FY^^fcGoh'
+    'y_c>P4}qc0zgBj(^Zwnw%e3>%*nZyL3dy`k^XJzWlRpKoudi3PY4dwG>~!@>&(cbZY<)-LgT=2aYUni!ciX{2>VBEq+WH<gAB(<+n@KFRj(w_eIX8SJo@-tAXW`j=jSpu<qw2>7@Box}`j&XID|&EW'
+    'S2j`N7&hy>b3ei(P|o=ypfh3OU^{$zjMZ4Jv1IZ54L%H8r@mjoiX#o@yZKEyz9w<|7i&a3g~fZ$`=D*##VfY*sUi`}%24v->an;SJa`O$?R(e62dsSeyFqga_;26=Y_V_XwCnt{Ru@*m{q<+?OAD9q'
+    'J*n}UFZ^`pJ)Nu@RgoNi8LVSmLWg*s#iGVP_+;rjS*TC+l^q=uyETVb03duDp549G<^^uhjdh;?9k1_2DOP{QE>f|}5U0VZvatO4jQPQ3{FAmjugv}XR$PyU7c+ff)Pc6KF-{&h{@{44w(%e}Rp^VY'
+    'M)z`+(AGkqdzTSf%Zp*%`uM#q-nXw52eanAc3!UCr=#BP?Yn(;tLNrWjd^=`Uu$_MdV7nF4|IFr+p}L7<SWXXcZwHmu=05K<`~j*i-R65=T}vA|2uDV3&4!wUvZ#AH{)5*A0C{B0%_fj_r-hc?}gAd'
+    '*XD4cu{o;P&n_CW97wx8<nnKd#`)WIr*G(;EzS0Jx_Enm=J`I!Xf3;gAwzJR0sY%vl=-dnQsjQI3ufSq#c6;NW~*Mj-<5x|No1z~x4Nyr&sS%kJhCc!QNL8pH>>8mhxukZ{Sz+VMNq0<6y*4Z^sNNn'
+    '*9%ap<#+{dg>h%Qof-F@ozH4V^R#E+Y<`U>o5~pC7&Yp$?Mn(<#K!5SvcL;VKWG-VnW~q>9uyrp`yp-K3lE_;UUlMKy!SBdn)f(Z*gt(^A~az`yAn3glIobIovY))G!zgh)h17C^^q0(UsGw^y#~Nf'
+    ';miP*yIIxwH!J*XR-=V1Jh2U(3XmN_H61n5Ag<2i4e#cC3!gU}8(5JR_uh|J?@gvZM@660R4`6lcED+XO0i9A=LeF>IvVxt(!r66;e8*QdvMfyhwdSB{FB@c?7MRxqIpXe#{>FB25;X#aroa-=fZ*C'
+    'V)}OWetV{I5fH}|zt<giZ!kx>eWMr`?DDq(G=aH5=bN?*c-}|E{0A3a;JX#yjA1<3x(uZZx0d_X7XX|<6WQ$Ez3siQ=6id}`h9`rr``S7%bzyy{<^<_L;BYJe{5mSvF<1FsYkmo>g}5yTVEIB=|FYs'
+    ';~(ku&XZW$_d|E<zZbRoj#>RYnO+t-s5T!*dhh)i{F;8i+;gSdg#fFcDUPPx#`Qde#v9SNJ8XHz!#<T=tzSm8#LW?+abIA2!BBz3qWcCU)x7n-s~Od1iSmEOR)bC}s?~d5;~{FPGK`4^+aA>6RY%rs'
+    '##CM4-Q$^C|E+qyPP3MN7Y=Xlyl|!gB`$ZBU-)G32)#u}_l37E%+-8>9-+Qo2Db+Yj@JkEmPn4_&bxxgUBmrx2*ZzUzs_897loL7{_p$U|6BP;bO({Ke?=Pr{A%W2x8BaH5>z#mGZkNI@Vw}Rg8`6O'
+    'XMf~HQo(Pfo)zfZzy?Fy%+zjo+_Wl;lNB+5*{WMpSsxD`syL>mdaXey@8~qbzGWP~p**hYiw7&i`Lqn$`F2_ho8*;FKyHsHAPZlQNUc5!4h?PROWn*+mt1jHb@XKeJ#sC$5?xn)`l0Q`o&RAy07-PD'
+    'G(nWb`$lhNm)D}4L@X6Y-51Nc%kFikzuy&pd}Hq3%vG$$;uWWZXWqp5>E_2B;NZK*7tKcjGT!3tb}#Mj_v0(3S})(A?sObYo!1*ns$*deuHwnM<M@qTj_2dbs?PVG9mNP%%)svA2-o;+U9eP}UuyRA'
+    '>+y$p@gnm;=$Nu_ZJv9T3m#{T63-J8@Or=Vt>D+=0PNkGUoZF3rF8#044BZ;Vak3l-SQ@)1M1^A_P!N1;)%Z7dsz&qeSv?U{l8V_9kY*7{dlT=eDF-dc-H4(Y&RbcBpSe{s7CHC;q}lUn0D9$8-b32'
+    '{e18j{Os8N?G}n-VA2k>a7y;yJZpWc#OlOzf)ck?ZVHV>;Xt3>v;{P-qJ}EC@V0F)%1~>1ebW2_Zof2xb;!N+_sQG7*_)pUhN0~8Tk(CVzYE;=cR;L4P;29sZanENu49d3OMS@Q>DeXwHyZ2`0Jt7M'
+    '`@OjA_i^MT)x53rP7MIK2~Qh1S~=zXPQ6y<$0Auv(-DiiH`q%7o#bQ|%{vbK?MMB1&>Z_AX64b|PpItga^7>cfA82Vo;vXqim!wOgAPu^o!()9llCo}=2P{Qyc!vf?`@im?`?J+@sLlzKp=bI&8ELN'
+    'j^x)dz(M@Y9A>HCrRv{GT$Ly(XGR5ArsHE^Lq5Jq+@ssKG;A+_7w>Of&-Hgl%bG0!qjN{;j}L$_gsk5~JHM^BR@0QpFfOb<ZT(xTe?PX&f2{fTSh48*hAv#<|IKse-}flh*L@Sm0%MioorQ0G`yo5R'
+    'k;EcO#~oH}|D09S2%iz}C<%-24d&Y%CfwUE*yKKCtdU+m{O6ug-mBcj0EPet`J|?Fkp;j}F;GXUAC}IQ@ZZJEr}^RNGwAg=ufx1}zYkmSll7o6xlc-0FOH{dU}W7eg{_37w-56Mo<OXu!7q3}+6o-M'
+    't04<yDGeJM4j#478=dMBShIBUSI(ZjL7)C7?*#bP#c#sA-+Mp){k>jBXR;peFEGz-IOhGlG4Co0c?md=Fxc*1^s;VR;>BFfS-&sX{eCUKsE&T&)MKI1QHXMex$h1O4Cp?%%M0y0wmvvEeK7^W%CVCA'
+    'u!<7RCKrx|zX3X9_}zK06OTOsK-FuIf<kRxsOztqxOeA{aE~A4<?;Dcbw1LipmYqzmlyFqO2sm~Wmdg+<Xp~I`3N=rc7Tn<BX2s;kag1B04Wnb0D!z=^4*9)Iq}aNjWh>rt&<yfPY@sD0<Uh^vM~a!'
+    'anNh-u0bhg@;XBrx7#?Ee@kzldSHkjT^&o9CUiX}FW_!GP1uWu_EoLT#wu`v!CRw+Lf`944D6?Sn4Y^XaS}Lyv-~L7UJCe%ug03lsWccd8=h<LHO%P*i`RUs+CMR06Q11&vR2`UK(Q<S0lmY*jjnpd'
+    'j?0H)O@l1XTw0z7`C$Q&@$k{ONUU*yxdY)Qpr$b**+Wr)b0o#0j$4rNrfC4fu^{IcFPN9C4E>6L{qbJ962?h?&)z14-Yz%N_Yv=9{p27_<|NH~$l#OD=by<fz7(#9p`4z)WF#YUNLbYN)u<OaveceS'
+    'q`b$}No6I;7nj24GZD;N<`aC>y2S(W$>{xU6aFz(RGYfOg^jBT$X*)PMuBXFq%9l`3#6hU{?JGaBfRir=Q<O@Z0S;tXfOlCRO2;3%RHz83NFPUC%J=%cQ=Rjzg2es*uS+74W`k=@2K~yO4t)%?c$(^'
+    'FHFV_5nl_uI*pJx&;SHsyo-%f+J)v&+nA;6(QztUOa)`aI<;ne^E_M_rapb4p$*J@#n)M}Cl&#)RqOm^mkdT+XMN}YxP!MOKnKJhU*Z$B!j1(|_?RvfMhozg@kJWH2LHLDlirV>eBgFVW6~MJ2R$?O'
+    '(fkq6w7>c$J>j6$6%eA~UKB|KtG8tOR^={Xs5}b}DK_Yue5{`>pz!q;7zHbR?86C15d@L?m3U0ZC>t5ET(~?VVDySzneT}1zhIBu>XI=zU1=u;HmA??!I&d9t`Xzp6P0C&l4p=K6x16qyVD?v_0tPN'
+    'F<EV77B$dxG3{vlf$?a&*ZE)Yu?+XZK>aUZi&Wr4JZQ0BUu>NuZHJp5XApwna8K&#HDLE^w!JMk-v|nC;*LJw@U$+nh;>a$u&jIn@q>eQ^xWu@ZpX60d~|fynVkm{UX3yFsVWYYsxz<hMXEU4g&)3w'
+    'HwRugAPX;Kx>tzi&+ib7T)pY{Ub{Vb?+bDtLTFy25H+s;wJK)OHrSsLb_4N#QXp|ZisQ^eDGJfT;eWRP2UISz4ZhkU$Jk4MQ5&kt0$$^{0&W8=hSx^vUA@=`Ltv5yc|Qt(7hX~vLnqi_;zWvN4?2=z'
+    'Q)>^Zhw{v5UQ9$k9RA-DxzY$rDgse4u$y8`a34R+W=t3&$aa3S2mq0RfNg{??DwxGIt>8!h6e3LJ4Xi9xfc&q?L*m&a|OKiH37u^_Y|Lk;!vq|AfHb6K0un<;~SR9XWe=I_o6r!WI#9z$%<6p0P(}*'
+    'LNNJBb-&ndlMm2v48V7R*N0Gmv5O{RPvDANK`#g@J{DA2+r0V*f8Z_|O^`u)BnNV^6LgKxd^%Y$?EwyOkEo^5yiY0Fd#<NJf8p)%eHVXJ8mi3d+xF(8-<{7{!6E@?%<;p)F)MbCd!?snGebujo|1tb'
+    'WS}(e!A|MI>mdMGA!0FS<gjOVAaVK_(C;h<K&dATxmkS(uKT|)Qp?$7->L9l#b^B^{GWZ5Uf=>dr~q`SgB<VAkh8@tuwf%&+JY72#qK0)qq?^1zLZ1nFDNS9p!{MsV2XID?USxoB(jG4)iH3dqTt1$'
+    '27MXfQ767X4!aGgsc`kT#?)`a1lt8L5Q+H5#z+y^$G7l@BMQxNs&6?upm4XY>WG_NILj_RQ9<%Ef^P3s*bU4Z3jw<-E;WZ9zH?T9kw95HcfbzO*|$o`RjR(T6V1a&!TY1F{<z+y)FJ)5Pp(g!FmQjT'
+    '&}J-x0x?3xhvywPE<NaF26;N@9~Rdf`XN>+l>~9WeqIC2T*>+l1#Vkc8OrkC2lRd_wp+>oR5kB)Hb@Gr(GQ3l6W7DVS%cGE$it4%jD^9PXnXx$e9jLJC{4!2*Rcbm*Ec+>gEE{!k_UIC{t*0j#x!=z'
+    'hAH>!dsWC~4)@I$MGl5V=7X+si->#T91$=~8}40is7CDvFkF6hpj7gs-y8t25yC*>|1NgAU$#Fy^Dm#4!zCO_EQK~6BQFa81rM>^og%V@PWluF+h+k;XW+LX;nDUpL6m3@MSbSu7U!tkEhs~Z72TwD'
+    'DxSbns?iw-mw{wx(+|vGID*iy0&p1KK(SZzm7KRTUH%qhY4U(yuM<iC8f<==U(Bj*0dtI3asUvwHv8PJH?2Vx>(WYGMhkhHA><>jFx2`unvYGxCmZEqJF@wf_?jn1!u+EFJ=~J*V6zyUt8v0Gg?t&f'
+    'oumYt=9o>)6G8_lmN;fyyzEgn;2Lm5YCj#E-#q^!U4!PK&1s^InV`INkqsawvr6f+fSXQah7;Hpe>{H9Wueq0HDT+96e+n6et!W~R0G>2tzJ))V2+n&;0Af&=a*@)`DA6ymb|LaYYDz$MOg{%uHOb&'
+    'b@}9oyK<yQ@*)SRSvR-Dn5&?EvZ+lfkny8}seH@?a0wV~=&*}EHYd0>E(}MPEwm2-VSOXI^C8F9Hm5?9I)H=EL7~#$ga7yQ`}-(=1Jjn4AnwEwiOqj!J|SrSV^@^1KCIN%M&HoHtpbSESSU8NhHMts'
+    'ee=JG=l2S|hL!{0Z+Wpp(ZpRv-(c~IxyCrIkaSwtEkXbu`%JxJsaO$Dn}YdN+lf_<j}GGCOQyfm(QRSC*M#Dd6M<9XK=_F!4b(nNe`lJ&fuCMQQl65<PRcl~5U%JdaICWQr(zP^&wE^>Gby)L@DqOA'
+    'U2cIL_~1!1|I@mk-mgQWa-Vu#(?sya?4Pm<b{6}d%00+~=-q^fQPJfEjBAX`6D5)>nG91<sl3*$b|%H?cLyxbBF|_G`)g#X0EwVVdN@IJQF6!b%`2F&MQHbBt)lnbXe#jopg2rQputem=vES?f|kGE'
+    '!lZy*SG{kvIOf=V4QxXlMNGT1xWy)^qSJGQF1rZKQ82%3eoi(jS&#p!DkxkxOq3d@pD;iGeU{MLgvG<_m6h{`piDqt$qE*~R6vw1_ug+pOlW!+$rTft-50o)@XvznP@Cx_k-_)6>pgJL+;tobi3(?8'
+    '9SmWMU2~41-Lr7}mT;**g=*TBN3$j@j6l0i1QT7LJ;BhkpYyDX#A=xH;P{y_wv=GUd8<5(V`{ZRonwg~j~S{T3L^&hP3Jq0Ix?nKjFH;JmWOgvMTiEtCx-uYAQ%ahSHU$<tCHnvECO{)P5lKXEbh;u'
+    '1H1;JUZrT|P<92Io=PW5Y&di7QjOXs4Ix0Rc5#(1w4e)_UR0A=BB0v?T3C5lcUB0gcC>YqD9OTe-2sY#D|rC16>h-aK3JtA=KmRf4lc4VOVsN5IN*H4)ua_uyPE6=l9K!TiZjoAYpBFoC2rPTCCe`h'
+    'XFPUaeWG$Zd4`hl?Z4A@JC0HTU;?G_6YqG%UkiOd8mW98+zvna9FTXeOJh^Gy#(lZ!2=<0ch?dJCe6!Gv?rXPIZtitB3Cq5(|t>h^h>tld}{!c?IGliox?~(Zm|tdc5F3V1`HYpaBQ$`JB`8%f=POb'
+    '!{;`L$2w9vW8Qx+$)cv=^^yf2A5`sci)c>7UysGRy7+4ll-ppi%=`Zl+{Rhf=(IupcEi^}8OWNTaL76CmcJA2$JycztI+dkagfq9le!mSaUd|{=+H0)*iYk0=1<;v{3!LCQ%PAJf#6#uIKrpehsn4%'
+    '@1zzsFN~Siyr=}?tU^q-h-u825cx>BM030Z&2v;ESexxEr%z48dUF}W;Uxc{O!xDriTKmls!#Cg-$stqrPYkoc6m>sGs)eS%=KKM3zo%1lT2*K3=^vXo5=iWJ<~1>3yaBq#6_<<9(FJhL;2u`V%4yD'
+    '#q`D@2TQ|1unQnla-!JVeBZ1=TJj3n5=%0Vy}Z@wVtv|3z1t#-u9E|d(Q3^L)0_yc|1Prh0m6GwT%6QUdpR&-)Ox}zClvUWnzNP!0igY&T@=GKMiX2856-2K%2^D+$y16-fK;ZYhWw>#gw$M=MACo9'
+    '$YK5g%3nT!TmeQ-H@oIv(nC`nX(q;I(A>r9nCUNDGJ>mcev=+gO?ZPHjhI$NtyeT*Z<L71hJv19h9(o<0wN`xn6Mue3HYHOt#nTVg(j^=%sGOlY>hTblcnxXm|D=CK&=`{?*U_g7uw}FDB@0t5~sK%'
+    '#8g~O9@qAxhex3>1s#TfWKdY+xDlBZu@-4s0F0t#dP;0G!%vc$SX`AK7(Z51x!<1pQ@5_)%B14xhY3`OGyP)K7zMK2wIjcq9dlO0%;c~KYvi!aP<kBl&3XW4Lv|%2*gZ3#8sdK0Q{?<Gaj+IT@#pzi'
+    'oG!*m+=M=^P|Y`i&2zTm(rp62-4z+Ywb7O~xU+1Hr2T{~l+zp^pL7i&TqWxDk8PoXl{0?lfF37jH^~etzspI8M7x|2*XQd{cFLbqgJL>IO(&ki^N@om`f#d$w=WV*9czG~BU+~s0$b`5f~nMEr0Gk0'
+    'v0^K9ZKPTrwoi05^J;uJ8~Zh=F&5TP$NYQv0Ijp?6T&t9tDc9&$5tQG9`|N3iFPa4AColr*C;jR1Rs9^X+G=D1ulg{Fy#@Y8Hyjfxc2g!U%YN!LH+F^=Dh8+e_kgISCQ|Xcu*zH+yoQ65vdz6OB02)'
+    'alSdcwyjk&Df-LVh2>x%<a^Sg1`Q@-;Y3kbx?A9-9FS5+=g)CSNPMd9ZaO1eGu0vESeBqDs<4i&uZuy@;D7iIRICESYGB%e(Hjpc@wqBxc7>Y<Jd~!yZT+YI^UWvJ`ZEN6HvXYYPy^!S=KMRl+xbRJ'
+    'y|Q)J$+<#Z?ax6qkZK#0)nH<sq`zlv*PoSy+ErAJ5rjCQ;W3?fEO(@n?hWGi(q=>s9knIGuBJEzAFK1*^nkycesu99SQ3{Lkn<JNLkiVN@QIpH{Iu{!TPkY?KPY@;!rLbB6BamKXQk0rET+rvkvVI!'
+    'e5p^!OF=;^ng|z`TgJMdM<@87wUbx`eGd7*jRTI8Ty~<D0w$04x`>d~giEi4l#lG~(ky_e6E{n9F+QKH!I~z&<C#I*wc~rZW3-2!KG<st#o;AU%D0Fg?$G=85HSsi<qz&|2`9HovoNPKafaaxf#aJs'
+    '&1RemS1~Gt#>~Y-27AJ{`e1j6;z55K_bvovy#)J^^?q<dnaOpnVgIyWYZshHZCzBx(9Uv3>u-4X-&-w%yJ^cE%fgzfpl>~~SrP=e52Syb1MxnFDy(jNnBI0Ke%1pR;#+1DD8e9oQ=!8O;^IQbZ$)j1'
+    'xlQFu4^9lxal;&RaS2s-8(J4VK*&`ctSIm`05fY}nZ#XE7x^G_wS90^`*?g-dJx1kdV*<$yM3IeLC0wDglVq$0c*==1g~qDUJDlC-M_lmNB5)ME82qP17Na3O~mm*)6rw5A&tut%EN}`N~5ekq-h*L'
+    '?if4s1nw?%+hT$lWNBck%_sD<EER6gg-J<MX_`n6U`kH8dYg!}mDg=iVO_HdWKprB@z^BsjN5a?j@c6SqA4>;5a&sD7=um6p;=PLF*`V{9?5Nz=X>G$UrECgdTYYlTj-^q(lt$O>GT?1tJ?`@6Wbq$'
+    '0qa534`;f>3m*T-U3%cP63vb@$A}l1(Y&SVM^pHf==heU%At`u)Jw2IU&;MXvI}CzBd7%gjiNc+bUe`T9QNQty_>sm>Gq}#uTlDq>L5IQqED`IH{>Q(btwOclUk@DN1V{F{dCNfmo!c=j1_ndZo?)h'
+    '1Ci>Yd(u0?gj<r?Lzd@^ey(zWc0$NQw<lOY-_`fCKQ(neo0OjFBl?;|2PT*cv_l_Dt2_d;7cHYDkpQ_ajl3aon;R%7hQZbbG`rDScB;`Gcz5R)2qnkkG`kbdJd;w`@$kqKeY54N`{xWFbgpU=PgWT>'
+    'J6(%2#tIOxk#;%cYj*c<@M5{dZPFFFKXgNIKIDLVSqZ|Wam}dRr?*`XNU`Y=_W`e1ua?*?gGM)O1iO$o+0_o2G$r&wm{$?lD6vBgzbdaa)kB-alNJNT9>j(CZi}E~7m1`0W*G^dwB)>SG&2Mg|B~cr'
+    '3CWY~rtK${z9ab`hqV`IPA5>S0XQr1Cu8VpH4H@MK!(_e@#7a6xN=R<bn2T%-U?DXqfPSgsPOir7O_t%Jq{|oo=R9pz@UK&bO;pUZcGjP<=0Ym{)|-DOHwlf{Hqf86u}_#u@JfrHF;bT123?ps4}D8'
+    'bm{t2M5rO^kpgFUb56QHy`9_bg%5b+sRSW+pXc~SIgE?|wD%J;DQ9CAGPwb6Z4ysFwDoPE1Cnw&!`HlS%&xjKu4x;&NMyqnT!%23;S<IIM_6a~paUxs)O-7P96iCup*vm|8guulzumiy?=}7yNHSwv'
+    'D7Y>7427^$|A%OFXzhW-fkpGH;HF~`3i9~D{&js!JM}Ar3$e-aRC5vnG%k~%4u*E`ehL>rl|{h@6i_cxBu1K*k-E-~xJrHJ=fg%4fB;C?NMb0N7zV7ek}dk(s|)ip4&j$h@%jQm#$!D!`WYyn4v*sD'
+    'Bj`rL@@sx%i#C^h)Xsx52Xh4yZz^3ZM_i-}!xZUYcMvDNoOTe_q?N?9pg$q}GrHHZBRfIpucXlMlqfOgvL^((UDm@bSq(uZY(b!*6_Hh%R35J>LiIiAN|ub{>Hma(LvPUi@^FulxAh6pX{8B?JgP~('
+    'Xur;$?@r$jd(I3JqfR@^jLaQW*PnT)owU0r@moyHFme3D$oki~uDxPRH((cEYfOJE?8PT572}sMxxG28IkEL>ni-WiUF+b03@ni{Xtg@f1B>_>b3Oy*`>j850XRph6up&H-3m8P-+LzCd0?i(Sf*N-'
+    's?=mx51WrJaRSkE(}f_fPTsSFm_<p94>liBtk&SHDFX!=HK6SOwm=YkyfyjilF>S%LU-(jW_wv}8f5qJ(*rrMQ;jx3`)*158JrUjhQDwSyZw}HM9h4sQ7`;bX;IrSAeiB%%*W-ePgp~}{94AXuf{2z'
+    '?Zkq+zVG8UenLow#Jb59h%sE;K}7$d%%}g#>aG10U?5biM?7OTB0$o&JTfe~XhcUNc(;bfo*$<bR&tsb?^I*uGr($0v5U+@;u&JA*(F!5QNfI4kZu3Rc>Q;<5SI4xRu6A}6bVyfEOc)#ZAgQ+SDj3I'
+    'A3C_)Y*IwM54!k>6=?1*V`x(xMUS=Dp|f*IK$CqVCJv1r#RqcB0<XtS=yxDA2lh4#Re=G(s<8SUBv4P~ZZ(u;TJ)?Dt9i*ZFiE=FtLYw(UXZwjiMx*=lgaTq3jMmD{~#E@^l9G6bn*J7h1!+_DzCQw'
+    'h~TAv_}4nY_y%5iVVz6-{>riqjag-48I(edEdiUi2&wgYiR^$K_)rg?20o54u)=~J_9idq85#mvcP$){%8l7!m>$AjbW8@t6AkD)V1phcFp=n2G(qx$XgOnnP)vO2pjcbTl#@}2?)xGXi=$3P?Q(Ys'
+    'hET#@dbCO9N$zrCiP$0za0nzKN<HJsR7Ik6XyoyvrsE`tOPjh;l1~kVo3RSs{O>r;5SG<|RUQtx+ySn_4fjNHoYz%KM(V7hj>6^!&UD2}A&jN*4^C-=_V(>E)?2d10PeD6oy&#;=7*@#r-vDFRDMz@'
+    'T;WFptEEw=Fk?JI(_%>Pt8%y+Qq$^VNsFc9V90?JCi7^ZJ;UrJe+6X*{17S*LmzO1CupDf-2N_VFC`3jEi*i7_<wiV*NgfUQqP*frWaTSSXd|gZoJ3&d*A(uQs!7YydxGSQfQC3X6Sb@NomB`n~DX~'
+    '0IBIr-5ht&$>(pQ`Wz(Z*F%>1OTG<nSL+$WuJM%z%_VM6>$FH9YTU29&Hb+Ex9P50iZGI)gv}mp$KAfa%eZJ}hDfRZmX-5qddFzN9z&a#O9)f(*P(=8kFd}Xk9(DL%>%!G?WJ>%YXSVY*8d(SvMc~D'
+    'ji>#)XXP8MoMACJSM<q`XlF-y<M{i%vA#3JYGg1(NmkQDco3n(6bRY~2+F@+>AN=b`_DF-QfGF!L=IV0QkssYu7hD4T4%`EDLoW3uqisMa+%%(uc;-cE9&4JdfZ#~RXE=_eW@Gb!DTCqM@Gy<)-`|J'
+    'XWciLTE{~}*6$16&+tt;Ym=$(W`z;HFYB|1{QD5!kv>kR{XLdvXW8N&<4|>3|N7+GXXvh`yn@+&yq}zF@9();i-sVUqfZ*Ach<FPIM_J}!?mokG1jq~FSL||v}Ap{1oN39W@SG$D4bh~ygJC&YvB+z'
+    'eyEQIN)9{y9=>-lkn*B?F!CpPdDQ@r;6??uYQeWV0nnzg1@r4pK-MP+R`Nh;sYl-uvWB-`3)dve)1E-@1JS6z8q47P$xfv>U5FW$<mEcyvj-?ZZ>7jju_Oe%G-p(d;4=0gLmnjSBL1<%ruJ|G3L@I3'
+    '738fb51IIG_{eec`o_TvysP11kyXJMRkn&RCez3NvnTo9c}j{hBXiXvFY&ct2Mw{_n#w%jR6xcGENSeKgx<6x4X-gaJbO^EHjHm*lGEWCJ@w4hAy#c;y#XUiO%{oDO(ZNt7E%jpOqa(t^xv?C88R<%'
+    'U(_Mz1r=lyBc`p?Q5vnj?Mbr*kRiRs<EmWH?X)-$mQR~m6w)o)yb`!QMPq2Nv5a#Ufd9?CKeTN3BY~V+KC8^{gTt9g9&pI2nPE|{v7b^H8tp3_ob`R6_yk=|v;V{-7$E?+J=CS5?`N__@Pl^nz_((i'
+    'UWNVQSUI#x-?vc1M*{d>u&_Pa(cs2Q-rxyul0{~ydlcdDZtkkEDf??MWJbN<N}G#+g45uS6Fe3HVAOC^4URWP`v}sO6JbY?&6|7+I^E1Vp<|##X>!f&a^|Tz8-H5+9q?>n$qOjJK)PGR&isdJ7>u3N'
+    '@%q4|4%zD5CfM5!CW#~0q|<xJx+Y4@&)}A$r=)@$(fmrb`&4J5ZuoDEpmo$3MU0=Zk`&5Dj|s+>!?_33hZ-HnguMzoiGi(!p8EJ4hG`LmhmkQ^e-Z`pjCNj5#}WqVMDRB8wu4Gp1?ZUylqGYsB?^u#'
+    '%*{a-0ymB0Y#VY$^INtVdjRRqJ?Rg9t~4#Wt0gCsfsnJJ9tI=<>s){L`}BAXy?w&fK+th3ouWttOuVfD)?h+L#Cp%*u(NTW(m{5z7kJx!!f}2z_yr>^zhw>T=i?9i@#D#$0~@-eCL(f!wM_$d<;B3S'
+    'eP4Cls3IlI@cferJ~)5`vAl&ear_h6*nb=jR}9ig?qnNnVFb0P!Sg+Fgt<vIZW#Vgi^dIdPOQPN9In8e@&P3Qy~IHY>4sou#XnRhPKx?W?^GI$+<pZSpx=C{V#<PP3dok{hl_fGcd6W6BB(t`nwC5g'
+    '<-Jz<xoQNVuE?{SsrF(Yh}Jcfrak8W=33SFNHw<f_rH=}3%m`;7=sBT*^uoiNZmVOXhY_lRjTZyia|f!JzUs%S{Sy_=Zhc|wZ%0cz9?Q5XfmEe=y+=~sKoKH0}3~4b*%?B&X2pJD&C1q<{lM(zp7uu'
+    '^;f6VzdWEn6O1{NW2i;J-MD~ia*Q1^pdke}7MaTWrrRuj)Jkcro!`d7`~6L+BRxEMt435M-^2ME>}eT>K>ncfiKcIbMJWi8BDpjNlNwGrYCmp%nl=y|9YLU$j$^S09{}j6qERT4<06;X0jMrwzVPF4'
+    'O#kBU3Y_;W1u`L+9U9N22XB(<GUyL(VBXeSc5NgxnyfuBe7-+e5lg0;vJmq5TOcFCBrP~Lla$!T5X0{le0A-Iz3sLeUBx!#j=p`{Brrtue$vN;o<&r$xjR+OmOdfptUsHG0`Gg`w4_kY8K#WoXJ1Mw'
+    '>h)@1qbu%dEa(gdM`wtJq@;S<BpAF=NAiNEJE<MClLzNi!-Qq}!2t!9%n?Tt;e!+*Z2`xmTC<0n3f1vCG~OZ7LULnzXT-^Jv>Iiqh}_BE=%p729>r7(zu}R=xn%kA_L}j1mO@u{+MQ)Z)g%2P@m`Zr'
+    '#0w$9e!QucKYojRD?i?<Uw7tgY^*$w-h)v95fwwe8)k8fbuq|vVZ{6b*jyeY<+W3JI?TK#o6#yhVRJ_p2caQ4A8-V49|6&BmKTs@4n58o+0PM?kI-}{gC_>7jrJ!H?%|svydx=XtSLkJkfm)$#oUlg'
+    'iPbpZh!ZM7jP|@3Rs;xgEKoednV@s%IDlmjOzvQK=k;W#KwxPv0W;jB9w^F*>i05!P4uW&h_s7LUtCLd`>w`uOs7YELxpY$j~XfkP7wd-3u;O-HGArhBmN<ZB_~*y^_hYWlWmqa;oWnVoY&^P5?Gz$'
+    '&^Es!NA<(vkflBxK)IQN(Y*j%u`4_A`%-TUTty6omGgMCx*KhY4$fP@=DwRN8Rjs4asd)*;q2oe;gprsc~W~N3OYxMmUXL9uI$8X@8s0SFu+twFyFa|&(iQaAcAA#Ah>~OkjZ@`QF%&|9KSgSTfFcV'
+    'lK`1=_LR7ovXM}Lrs(DwLI4n|wZymFYlC`nuoKI=r|YyS_-x^9Y&(-qw_0t04l9fSnHyeFC*q&2MRKfhuqF-9^v<BwpLp33H=-g?k=1&wQQnT6Dy~=#zEi?IeC&=CI2Kqt5&k#r4B=+N;UmJTBTS=f'
+    'epMfmkr(=GN@U(n9ZZU0L#D`3rozJOICG+rT47+8u85bWI%-LFPt()M>72uDO^M4^<Xf}2D_)rQ(0>E*87FF5bmqDYohsIrV~@6Stu~>7Mk9FRo>b)13_?id31u8*BBQe)zZpoi(THU+-uooqlL~l|'
+    'Qm+A`hP$yCE*Ahq58-15860o=e}DV;SO4s>&Tj|>9%=%#GX<@^l2>(_l3xS@^J46_3Kb~ym@~jF{vYR&5eFFj3jq$}fAcRbuHDJd$+?!sJ-vh>iR?C)2)s0u0IF4=6P&PQWYMus4X8pB?lzgi2NVz>'
+    '_oPEfqrsOw6R=Rha&JU%o)gd82vqmkk8FYcKR|dM%qp%#=;V3X0DPL`enqM4SRM-;#>&;v9?hK^4&CDa0@V5t!t3yhdod5O;fLCccr9>x;(U4`HTP>Yym^7aj~7M8Ts8;ItSaz955-R2<PP;m;z$Q1'
+    'w&Znh4V38$^V_NZ2Ld^tO7Ikzu%|y#vn?+FiKha_FB_qn43x3Tk;{~W`v8C7&~d*L>|s0`ofApE?vc~XQc@<ZJM(#xjjoAOZb8R*;l9am9SeJ3sv>I0;@%(ayVMg#IbKO3m*gsX@z;u(RU=7gQcXjS'
+    '8OnT6ewAS^SH6)|Cr~xfoHhh6HX|W<iznQ840i!GE#Vs_l73tMogKali_<JBr*44Y+hFQrk>E8$HOtJs9K5n*q8u302`^X0pE@4!Qd3&!UbYf<&|1n7#(wDiPG!i6FTbX3PVo>W1xm_)N(sWol+X2J'
+    '%iE%#RA=CGw1E!o*JoP2$iHdGOG&2$?iqXLJ8#OzsS)@zP~7_fA#7ASQV`#j62ovSYoa%4+|(FnTM|PwgGDQ`msS{u?M#eYL?bAPV{IbC&(1t|Iuz^(gX)QZ9i#aOV?IA_mSnO|Z7>FJvzN+NJs(x^'
+    'MaPB9fBcF|Zmi)T4GDGm$&qajiOj4<4L78#q|Js{LzKV>x{GIw)1jK|eZq2l)BSTl-a}3)jFn*}kN^}r5^Foq2}=QqPFC@wltXT?H_@hS+N|1C<T<VAiytGKTehKqsr0>FE~5rT2vARdDuYo$lU`15'
+    '^P_Rd7k)y)G<k|GA3eDa(kC7U_dFQK(!tgp0Ifir^O~q|CMQ)!Pqc?&_Y?#g35Fz^(MC;&%aTfT<Dgb{^i-_Jas`eovsq;yEX<muUMHK0jBsayId_oU&aYbu={7|<kZRjog4PS$0y8)fl^8ObB_=qH'
+    'O(N0!JVm0pB_)pBDJq^>AX<Y5O_iF$l2={Cw%dLpF205P#*SdA9qwEGhZaP2asBz$Dl`kZL;ie}U+{GVoW?LTvu8y0pw@e8VBI6XO|dn~<--s7UT!JXM+RzLB$2lUAFf2MTv*M}4lpJ>vI;{7ZB#1&'
+    '7O%f+vu1nxDN7UiFGgCU#?rK2sfo}ZsQ!)^T53!zHmOQF!wxy;R@b|wv{_jw89K}I55-6ZXm8CKtrpfWBdDu8amp-=fl;b0Iv!&JE!MQrX@uHNayt(RB}KD~5>Yl=COX)wM^Z&;256OYl{eY;Lf6Ty'
+    '0%*tLugV*62~ky8dK3025}2IT7E6boiRQ`|oy2j(fSpl<l04hOYKLS+Q_H>iIGNPvW-Q?cy36$>zw6D0#}`PGJkchBN;ne?HW<#W26JeHM%K^_b@c<CZs6ExjaH+c(d0DkD$efac21Lz#V{ZPq6?_6'
+    '`A$8eKCnlqhYvcyps38WS{S?!ycc#GGYTKbubFE13+4nHJ@)`Uv*21p7CKlTE=PHhWNjPFfbkfUPrGC3hq?3>jl4l^Qde}XBc*r_nNJ=-^faUC;Vse_!xiPHvCcvId?lZs-(-7Zs@Q0~lj~zsbf+^Y'
+    '3!ExuxI=;o*yxNDlU!D%#}Pio`M8socvR&XQEBZU%}V?{!K|Vqc!+*|sR1QAGR+Vze?^}s_sSi)EklNBsN@iw<2ThknNdc;s|E=5U_hYybqqBZVge=&{g-?OH}1cT`0vJJgBefYgmnPmj+}dZPKpRT'
+    'X%tLS=Yo9PinOXll9{d!qz7I`JJ3#&;|&04vQZnP;Ih>gv1CRINx5Q`^R4uli<?@qdR^HcUY-1i5nd1dw|q0j+f{IyBAT-cr6FLasQrpli&}}Iwa{dLvndka^dH#D7MFFadbE{Hh-J7!OW+=QN}6+2'
+    '9hD_ciI%1Y;b{|Q`QI$4wNG$6=0Xg#Kcv#SR72H2og3u-LWMgf;|N~L(!8_YFx%SL{9%L1NXl37vnEO@#T&tHtwc0i7_};NmP~M(JKkXt&&|c+o<O-(x+YDW_(XSyq7xy5-+>zpS#r;?=#pfhkyp#|'
+    '&zW&nNK>9naW|b?hrws2M2-gVieyoSYHR93DA_s@Zaz82VI-b#b6TBmprBB0H5^ckEg9`HVxz<qi18ScN6^zX1K3be3}TRoQ#UqBCmG02I?v5y@kkpg1%9%SL+VLQQ_O=XvF%0==-_yv4>=&<W>gU6'
+    '%(TnffN*#yNNm%H{>Zs96bU4qw5OA)Jy;=P!W{0&4kMczwE}}JbS!8Z5>!Dwz?LR9Te(%&U@uJtWE_eO7B(M_1g%N>&o{7aBNHhZM~TADn>?ZUZCOP~LiA2t2)d?k4FzPRnWm8~^>jN*LkY)9_zkYa'
+    'd}zsEag*xI4=x=hAQ<N_$`@mZwaI#;lFo667Cc+h4n{w%%$cM9a^cWAfsxM?gdHJfBD*tSJ(D_z4*Qy$y(aLAW4%bwkfn?zrw&``8G5pP4>IhqRwk89O=LXTMO(l-xUz|-DchWtX(uO4r6-9NZwtN0'
+    'Oi3J5j>{v$FxZl`5TdfjUZGoOZ$$ZGjXcfYFuRV!vT*@(5?y$H_3-GdGI=*>DBrvTrD)-<0qA+sw;PfL<zVxPJ^B8@yBXA~*0SYwS2K<QG$|<Q<MYYcc%0<46atg;Oxa{G^AgXOP)g$o?#qAsDM$C~'
+    'Cf7m}z1K%fJ$c0TKq({H-oeEa-Xlx804d+^lk@|4sw0%1F@S>}hPWI;t{^&E@PZCTOs_<i*3vUp#i%r>Y5fMB%-N))uPLHH{cAGlo#8b_z&)8t$uZV~>tOjYdXq=+)c2@pm_(B!^0t$A0TK*juWUa<'
+    'd$_Vg+%4AD-8Or=>l`BmSu~sU*LXnnHCimSjt@wS4D@+BzOW^HihJn^aTxzGxp?%SOrjJXnI7ex%xf4{V&TgIl%n6^qhE{3{cb2I?(c8AALRvxoUO3!`}^e;nx0G5V9$Z~WY!D}zmdTK=b`hV%8XV='
+    'ty-&4bW*4QX&SimllEC2C*-qx7vrE?lK+1BDZEC^t%`KosOG#5^X3{6%ha%WlV_yOL3AYC#(gepixSrucuYf?5k|;WnSL{HyOz?URy0S8CsmCpXy@kCl?u}SaonB>%<YK;tSYhp9HK2kAG-?fmr{8~'
+    'N+{lN{6q4_0e0kiwdtt%oAz<^VHP#7j<p$^o63~=s+@CU9$jI5=xCO&evnmEV8PF^U=DU@#k8Trf%(sE05)dbQ`neZw<}tFDRl8g=kV^xE=f?v@TLsSPs^#*vTN&fHDBN}*HA>mz2?x<jpARzIf%2n'
+    '&p(Up#-pa^pl@lU7WJ$0MJm!btQ;dy67o1?kxid+u&|iu__7%;qP^YxM@UaaO+WGLR>GEtZ9CX#CAg|@k5xQ1a_)~H9Lt`kRL(?_kg3M0zxD_WKesA7`2g2cA<m%ertndk`xsN6nzZjgRT+Jp91#ZK'
+    '8pvxp%^)lkxz(Y-#sTk6{;2EA>)fk<8mZRS)1{(9yWy-0t7vYqx)wD}PRHm0#NNZ|A+PHAXzw_e^<_xLmglEG7--Z-*yK$`YE`CUI3eFSH5<Sk@C0{=XbS^32R6J0`qgr34+qb{act6R{YH5eB@QHZ'
+    'lJI?EHRQ)zF3g*L#7s0ZOz7nIvP4`w*=tM%;!4;ii}wCwhlzcIT0m_Uh?Adb%0~+xcz*&KYLEOIe&z?PoYXtqXB}v1@KF~WQhG$+6tQBAbmaCUhO4q1uUQ<vG_D7I=n3NkS=bQ4TAUFk^C+kqs=*3H'
+    'xgwd3=>}{;L=)??&^B+z=SbAd8WL}&Wpu@#BT-`V2=;!1oO2f~z-WsWI-PWL5h4x=mwsm)RY<H`qsN#$vyJ}6$q69&56!5xThd4MFcas;ejyiGp_<mtWpI6bA$`QyL;`{;#&%CBB!|3gR{X>5L|*tR'
+    'Ojuh|#;l&;wMa*_h*oCJ;qW+{7R+fE5N{}tY>+2H+xA9I?9S|yLT`Kzod-K@LA~0+aH+JSZzM~yTA7-O9-gn!fYicG9u^dk9qVN3(N|QtpDa47uJBUP53rEu=_vUZ5u%>WWs-rM%;n>;PBEbm6kzR#'
+    'A#@#mw$mjllW3>~zlsKf+kNY(k8eGGKC{=4q1w*ZE%vry@NvSD`kJZi{y}DIRQA1Cb<#k8$n?HHg2Habd5U5i_Kxr(Y-C%E)GaN2uZf6<M$`y2EMu-<jf9}UE>>h6zb#xMabT?AT+NJ`Syv8W6uhG4'
+    '_FpRd2opjTCldek0B&Z)bnPEuR+5co4H9N4B?&Z4?Xn!G2T2&t1MovoNFW_qX^KXI3LY;S%XY;;jig3oB$}8c;mt4-Rj?@K{;g@}38PJoj>BoNC-K4E8(QM4!QkIk6vJ=~Yhmm%*!z`irdmbB={~eb'
+    ';efzh(t)xfoi2?kf`~0AnwF6SO9HbdzGqmw)d<Sc)jZm3_K$54&wtpz_MqIIaBgR)mv}8n!`8#wr)hQ~aR~ols8OWs%UyPj7FSqn4MNH0OsdAQOP+yH!muV?!jQA<b;1P&zo9Np^iIkRf)OLq$57D2'
+    'jKmwR&?2K-qalSYPV9YHZmi%J3(Cp(HpGFFXI7nvJwdSU^pG6#sw9hiLb64S;e|vJ+2~*$SY_5|1<OH=D<5Ekl;faDBPFwm<UirDQzMTZy~GgDc+w1gGMW%vcN7u;9*~1VA%8_T*-}+{<b4Xg!&bs='
+    '6BR(*r^aD+OYyLs$+c*vVV=z)90`A59>Vd`FLTN1W7ZN05Qi7&%{>@cJ<(A(hD1INl`ZtAW?b3f2gG3PLQqGck)0#HchfClQnm_%iTm?R?UfL_qRsPf_`<7&TE*qS5K}r*_T>uWU=Z2|$piOTOZkCI'
+    '>L{AObmArBnQ5Nc5z#EYm$mSB4X;^Vk{RSIuO(HdE-5VQl4)ASe6P^zv@lVlkx*YBGPdneFfi<$ADVKC%VF7_3Z370q+tT-+D42s$VDCq>D%-OK9V%Bjxw%e5TZ`ZsV0e41carY4t~{ukCR1*$2ceP'
+    'ZEB%!E{|ek0MeABnxl`68{r5-^;M2`dV{zN)pg0L>%m=aPQXpFKd>_1&f{*7n+5y}GRexFYC40LYSK%D{|dSOReE)v<Xsj%&x5S5yU#IQ{x7I}m+zadcGwFH7^^md76-Pu=NVz(%F3uP_sGFN29H%n'
+    'WFALrag{j&Hdhe85WaEneyeq=*6wR6R;fpZ)_yw42%UyGMsG3@q7du=8Vybeasr6Nc7k~wk{dDneA|TYHd@4nPK5(i@R^aA43;r%f|nL(L`;Bqh7X?{$ub)x49%bPFwZA=%8fZ>R9ZBF5Sub$-*5rQ'
+    '6_O9JJ*9Rn@l~WuhMO(OnLSMBD`$TtGHj(SS6_QLh|{=9;kqRy6%PuSQ<QU%m7fG#TaHJzWX)o!Fxg4!=9)%80^xqrh^>l18DYUwGxjalTEqEILu$>;^-0Q4Gccc#^uaC61R3}j!<`mKZx6cFiPS}U'
+    'WF)Hdpb%FfRCJ23PxkAws3++uNKV7_ZNC4oKSnYQz>PNu!s0Odxv_sk$mQmfbLmdZAT^vH%6ucz#U{8ZN`Q-R$Oa^B9Fylui>Mu!eZQdf%b{byCu$?3X+S|Rg7va_*(##;TDW;8lp~CRMnpQE@T#N&'
+    'iaTgaPRo^4*G0z*jrwS*Gr|m_#w9y3Eqx*FgO)DMn#0Ftlj5XI%|(`2e~2_{$X@s`C=)s@Hi4<C8y85G8*T<uy8G%V^mcVD>&8tb;868UvLfTg(a&$$CW1q&VPy-QO&6uGCr1zFfv#l2KccnL9Lwsj'
+    '*^bIGK#f+VAq*u!`cw*7Vr$tIDgtkcH#YAn%9IOq+-}l3>ttA57<<eSliZfKPVT5FVtwn=4AI*st(M;v_o@aA-a>_!R0JlusI;IEj5WU$%3LvJplw(&bT8BoA3VQjLkxJig}-6!#v5vU0H_7^!N$!S'
+    '-aq$jOF!Nb4e)wC=Lj^N3OUNlj~EZJwTkRRFvt2MyS)aE!%W(8zAia1B?t@N6HY#S7~>mTHZa%R@~kipW-(S^@cSwx>!n!Vm{kA|Tx((mP#_3x<KcPu6Y(n*0PMEvLl-dCx|mGKv<L=^X_#4Q1OVck'
+    '5T8MIKcK&rvIj7ql|~(|E6;j}#2u`V8C^tYI;Y(|;E-a4r!0vNaYTg-B$6S8wQ__$c{XiXwiZoD7JCEQjK!=UHXYn1Pt5%n4GRYbVim-ALK-J;#k@i&20P7f#Gu*1keRqYU5O+2c>6m)$7l1rY`}g%'
+    'M>niO<vWUw2^?S!+mH`=XgPht+yI(Wn#d0KX!63;ESYU~I$w6!Xt~Kp*R#A}Pyut_fedxqVFzN+hImX_Rh($WnZfBRbln6Gl_Y6w+B(=97*`SxKtj~rApJ?}7~>4c;~nHx++w2*SclrZiG}?3NVh)_'
+    '$>Vg|toR!BDEsMIckbZGVIF`9G0_BI#V8VSY$fV2pJ(Ej5nCX^X1*^J{|;~w?my;J3inY4WDl40Cy&Aj?=|f?uk#uOq;CLAM&(DaWKBeC>E|=6kat(l8iNHj<D@-dM<q?sh35AWP|JEp#4*WY+oK2~'
+    'v`8h=dI;*ACsAlkCoGd=txCGpqdqQ-6vAFz3yt7o+G`0N4i+7Ggf04<oaYXBWW-^T%wb=8T@PJBnRP0f#3<Ik&TdD`Ou6JDzs{$pIK<C~WX(?<uxiDiAw(@{Bn-24JGubhru+BHt9%7at2L6>9fC>7'
+    'HhEIWwz|JnF5Iwb5H}<`Eiu84hx|RCGfDZ{hSm>J{{~kNqenLlao9cW2UdwN@VEpR`MzTe$vEl~AyO;Zqqh{4C8?qbI$Gq;7(;dZS>2F0*EkWZl59V5VnniO?L=w7bD5eeP7O^q#@i*4R^KM8ra~m8'
+    '2^^Zqjdg_?q19-iPVz#R13{P5^~kOPq-HC2riIG5`o(J0Q?;<~0f09^XPt@Zf(^|E{D@()yOA+dg#uex%ME5Li|`x7BvarIG$mEa`pW*o8{bA5(?n=Fcs5sF)szCy*;RXjKC19iOPd!Tsh*jGiMKmr'
+    '2dm)#*z{8+g&8Dr(N5#Q@|={@(W3zE(W7OCUrUpgFjVJk!AvPQqDOQJcSg<#7!p9Rm~s^a?Rmt$9fX1gy`D%b2C=&5JY4emPxK_ddvnqz>GjZq^)d<0Z@G;SS+|(BHtxqYQPcc*;~2gsO#p%+!_UD&'
+    '6u;Rm9<s?bqHiexe5XJt3)yh!)<#+ZE9$)#ly&NA==Rka10ZTmSG-XOxSRA-&Ilwo)j6{Whk`A_{Sn08TclbTr!`Q*G=#CcDPiStPb26ek3>E6RvB!7z77`C?@+r&QWpFjyt=J&l6Y%oR1f+9oM(kh'
+    ';gB46ZPAr-xFSsrc~u5;sZO`E2KkYbD5}RyycOq;#I26n;_6k$-BIN>xYHuctvr&)Mwq(x^An13mnxmVBd>pE!^@5vXVz;`xS=%O<keLtHTQ^*DiAb=5n%hV<k9G62EJk0<Ht@2Figz%cM2w`nN<Q;'
+    'fI4(0oWN3oZE9lFKmb$8(On8j6#E`pJGM`v>pA_zD!kYilwS8%9hWw*;4DrJdFi2x)_T%!({3?yc`U74*rD>^!+*f(^zUbDzXe5`QQW4e_a?x;V%G3IfZtnOt>ssTyefP*)|3I#`CfhA%BV~GS*ib{'
+    'H38t)@%`{#_oHwhLG0;ZX!vI?Ty6|in<tU|nArJhzRTmfDJ4mS!X6A4`1C4|#*$`C)%(oJDH;ZDsA$-n6HTPYT^8&#iHBd3zF=dO40%mr>Xdj%XQCcll+11H*)d^KID?X8C)#_>RLK6+AA)*M5rgxI'
+    'ZX5o}U4zz<BuPVIDlKA>@>#&IFf<*W@nEhWa?(i3d!F4k(_={oloDjK6oBN{lKwz52u72Kxe>LYM`=~=pootVub60vF9I_`rwBx9(tLGsvgW{+9r|-`j$|V#!{FLrAZ*jvP77@!8W9NhP`~B&jD_W-'
+    'FJu^@L-ip?!HWdigvR!s4o&8;6q1s<8biKHcWwfbj+7KW`vT_}ycLd+y2KmegOjHrNb(^f`o^r!#RO0i_h{`Km=(1Al5Ha`f%ii`MU}-eff9^<&G*p79kVfh@eSV^v=(5AOd0H!fBe}R{A6j9(Hy0A'
+    'kCvlY1{zu|B&=doD;L~@S$zEguhg)M%`<g*4#Q;>P#6Ybbi1Eem!$4BGRGD#gn#(`tF7#bH5azeEuQ$HFo+=DQ(@c5bi-YT?bk@No)wC<C2iQdW#WY@am06?!K~Ujx}H7=AWx{g#3aUm<h@FMq0(Sc'
+    '3&;?xMsw{QvepXd+`rxC6H9V}k?o_mHNiqP5DpC@6>Tt-n*Lf0F1XW`AXZpcdQKEGU`e7$4r6Op<#K_wLL&Bzn2JNZTFIm=q>X7@^%1{kz`)|<B%m(l)JzBW!cjb!I0$jpM2oo~Biam!F_gzX0Rzl9'
+    '!a}uC|KOH3QUSII7O&`tr|#?xnbu_NWxf^iqpUNvp+#m&ihyCMnAGfxZG8uLS=k!bXD8b^keo^c8d>&*pFyD9kK7?oG-mQ6ej@>;rZRWa5@$T>3NSeGkQ~L4YWxIGVOi`6cW;_)PfQGsGGl=%gZTzV'
+    'duIzY;1z(>*hQ|(go4Z%cs8HVST_dNuAC1+2%*quuE68AbAJ=0De-`9ajlZoM-L_5Ybr2j%0h^wgb|d0Dk@t`+|Qb(*5&896iWF!gCDsbmN9u(BM^~}a=@%~mQc(T@+s#!W8ApW^M7?_|9?w8{oekI'
+    'vYw~e|BF)N|DK`xy+QfD%j)dN+!PH`yZ&p6`FBhHPD8uw_+8eIPXSa;VdH7ZDYc3M!=I@|2JJOTOTN!LQ8UXSfMDKw63#SJ(QDx_1AlzT<eh@kB4os<?^KCwqU?8%5NVM!(!$Ut9C2%^pS_zmnr}}A'
+    'l418@a0KC}7Qx8SnY+@kLgw6c%Vts$^%%XRdU`6j4kP)Pl!PPQ33lLN2GJ(@o|-2Cn>^2!p5mly7r`|-BP{J0gCfQ|U%+ad^h(`+Mh5j5&dQA>osB(d(ScKO*%ha*F&xL}Lwg;zI-|c7!|kWfj5rI7'
+    'lNBGhIU{vj7Al`I4YB*P=;~a?-2gyptU&!7*`#PqmaGkaaZEciBm~VM<+`2G3qd0`SHeIkuqv!w&qE9Rjm)*Flo;=QovTdRgsAqNjzNvAA3~xnacd^W;{$@DyI|`hX#=^E-ohMaJa724HRaAR{$r9j'
+    '?iTlcPEv}sDb?*9of-q2HY*qKR((ho%&Ny_V`jmWZ!|F{@32r!eJB*f@BZyxbAIakKd*Q{I9sI|_#ti2l8OQbcn=_n5J_547Mn=)Qtnorv#M!^+_eX(#fCY9EFdf-nInzAc6eZ)A3{xu>LrmzvVm_V'
+    'ox!Lw9oLprBX7+p9R$#HN8`yXG`MOsQGI^5VrwTD4&o~r&DQfcv`H<qQ-qgkM`s~BlZYvFZtW+9Ohz%{DTb-&3|eLAp`_)pWIlO*G#e}Ve}a?+x1AzJBZQzQYqZBdSxhy=o+A#(8lE9do+0|(&R3t2'
+    '-mMve_?yC5ru;o#R;4uz%d{ZyY`no|!YO=je*b~gc4)*&_@f<sm!srETd8b?ZlT^fxguQQgNwn-pcdS}tcLyID4(Dg(hhA(hBLCQ`w*dYMnNwZ*W_Cb_#5i*j!+*qKu3X6tdJHQ3TfuG@U6XU0fFmi'
+    '66dDSmb&e!9ibve>iDm1j65m4sIiqn#ZC_PC7d+LI^@`iJFpNy<{dx_wkOgM3R7o~pern~O@;^XAA3^Njkqof0G;j=QYdwFXlyXs`uGO7*tZ=FO(DUrbYaBYd9%$$veF=9{wKzBN@=iUwKhCWqOvo_'
+    'CwCr%vG{^3+o0b!=GcB)*8P9sctP!?Krm}C#^_HC^HcO1hanP;q9JQ)I-N&<NMPrzzmrh3g8e>&BfeZ6P^<hIL2fe6jp3i-MT`wt2o{ciS5!H$b?uMrhAYev>h}gpGHYLRF=zjBZEVT2ct2{8dy;IH'
+    'up#S-;xXk>BK>cZIlf9pWe7BxpTZBtOJX}xc`$CoVGvYe7zS45D_aRV;{u|DB&@f|S*OWEp(X#99+59_5W%iye~OYh+IO+al6v2o1S^(!P%4CLOe?1L^rA~?kvM?qq8#Hkrb3+^zR4SFa3WjD{F@9N'
+    '3(mxXVSSN}@AuB%cNky7TA3x~Wtses=!(X(bugc-!B=Avqi%#16xBmJiXL4u;v2rV{n#;o(wZ6Fr@oGm%|ZGmlm-g0+@Jr)vU!C$laPUTpm45cU)y08V?C@KV&DbVSqtN5hofBwIOtdjCWPm7?~IL%'
+    'P{rKG(5;P6ggk*yVuO4bbs3drwOi$Aqin^i{w~1QI+80^IMg*@PbSnridrOXmf!``(Kld?rV`51e6{6Fm+?r`V<`#Nzxj;dOTB>)&|~bj6XAnmvJyTnQ*0YjKzf>&LDQD4cZ~A;h?)y&M@@!}KLkoY'
+    'f~+Q9jDnr8=932nsWw}@qF2Ea(hcwUb|cJy7yr3uryS1SHk$^$sPlPEFxH?=7^^3;iMvu=B924hxJz1(mmEzI>Y^S`DiH+pZo+X};W>$^@>};~(y|03aq}l=93!t8^>Ysg3W6YSI4P?<9HjF~0<{?B'
+    'Q*jNaEbOcaCs&fHsS_FOYTvM6m0<&^g~{vy06x4q!1M&43h5iKx3-*0y%Sr+)?~`SmKZd{CZVWM3tS&2O<uzuV#f4wcAX@1*%cLt8?Id1jZTw;dXHth*N}7fBCGb8wK>`%1?`esuAq=j?O+wPwz1gq'
+    'R8S*Vpe2dm<Rz{=6*ae=^jgAHO+@RkBv#Jc%Mk&$WR#N~7D#Z31c7k`%wHWhcPb3S`3ind^}Q&{q+EGf!yTcE9_%Ag=_t(ccs~p1miZx|cBgx7QZ>{=A>t$*QlaI<Fe2#l@910e>QGBg8EI&Iy=Uok'
+    '4wzvA@drh$&vfsP(NQQS!n2bt^{CR{L1vsB=5Ly}*d*tohD9>Ur;$3S%Jjbuh;3xWO%tw+V@VzrgKZH^>Dlny=D~X*7o+V5K<T6&GYvenYpn2nB^~n}GKLXTV{l&->)|A70~YEE?nc5blg?r%*Pb*A'
+    'SnykTXU-F!Y>rE6-{X|+lv~-)P&xvxhqOAA7=p5Q2K55+@0H%Q#!1|99QEWh+=9RNT2k4ZkWwyOmKFZ8lMiu=)H5AqBY1s?{OTc@eQU&4&Di_jEk?$Y4^Bx|_u?K1wx}tgg+VDi?Uf4OxzMUmcMNT6'
+    'dh-_Zk;Em92}>jMHMl4o2knRyp=@=6*qs=oHF9Jlt4%2UqKidUsBaAcOb;Mq#h_*BY7XL~uq^Eor}*!)lJ((IviO3Lgt@uYVK<AsGgv^pl#@$VRJ?9(G(@!20yWO+r|TNoVdFR;J%1+KXDsYZrRCt1'
+    'q~|z{7RJdY8F%)uG04o^RuGxS<I&;D{4Q?RaK@w>{SFq44jB#T42iks&Y5q6wZ0iFFGUjDC^x{<-%RG(kK9&^Xeo_xVwDyGXn#fEhsL}{$cG^pvokc#`-)29%8OW44Xm;zLW7UxbdZ+Lp%u+Drn8&f'
+    'p>^t`faY}Z#;xPPFA)b;Ve|Fhhl79JmUTWyB}AJ6I{TB^DW^_BK#b2R0Zhsy&1f=j)EtSfWvYf^28T<WoRC_I2V!DF)eVBOcnI3_E8_X`aGGUE44$oWd*eDk9*~uyLb{W34abQ$l96MgU4G1AXMjf)'
+    'f{D%{f+v(zCqf?Hsh%#>2t1`TOb({kk-|J=#=@8gdZSXwJ8tFC=eW19s>KH+KA$9-&3u>2f$D<m56*P!L577R@b{KqW54b-TPKVJTKIAq#;Hf4RS}#tfb>yueS&Y8e)D1$vt52w=*R5Gu-#hv*n>06'
+    'Ny5s~;`}bk_cGr_*(s?|#A2|mCXF(N11X2`&oGbvu(2x=s%0cLd>5z;vFd<Lt&?mPN~2rV|Gh*Tmo`>v5Uj}Ol~h<chMFvrv;){_-n-DRlVdquLhmXt*E(}QB3kingo6IY^$Go=-+z6Egv{gPIsE<f'
+    'xj#Hp^E)LboB(r^!Poe{;idPMvy;cf#tigr-0fh_aUZJh2A%s|Hq#oa;s<6>3){zb{sZLh!k8_4_X^7ao#wu1zv`^-Ma5N}X~O;YqJIUq-GbXnIJ%^;mmVr1{B1y46LvlCVxHBz!m+5c7H<iPVw(68'
+    '1tvIQLe62#P?gfw10G3T`$;sJsyW<B<FOS4nUxyi#SPHO?*|=@J=r?R@Fc%^c<SzUMZt7cSqcX810TF1vxlFF48akmfR&yio!_}<Wg|^n{jS2!V$exPTZLShK>*-BQfa6i92iU-YcjT{x(Rx$mJDo4'
+    'nytZ`$HIw{5Dcx$-<>2>$=}d|t5G9zA+j=dAW2>h&B#z4XyD&0&$_>uCap736=l7J9)*d4CWX!T$-x+8yweus@F|9Ec?(tf{BePVTyBu7Q`loJa$jm}YohiK$1)2Ok|3$;I4jL~>g1G$;DGNGUmFQ3'
+    'F;nHi{v!iiKXzbYc{P!WmmaGb8vo3uF^l=SZeC9#SOaZBQ$=f!YHaa(m@btXwct-Bdg_o&2w2LU4#HtcO7-xVZsd$ORvW5$+vMt<^uY!Vf%lV)Zy<9W(#OSCA^%<23O3}Rb5a~;wp~i-WNYRMbHW5h'
+    '%Xg-|yInnCK|<$?lFJEpIJBTehMbl(1=MX$O1#*9AE72j<0os%fOCcoQI{0ZA|XzV7*{5jB0Q^cM$F21KAT<=FA8tCAx$~huSCloptT*+=~0+AaZ4wSLohvUPmJQbik24qhQnxyPQP--8Gu@kzRw{c'
+    'c?x%VC>1Fr_{<-K5m_AXgSmV!Z5Qr;4~gNc{R9T{@v}-(NC+$XV-hGsF9%{s41~=6m?r@$H=r;)Bvd<?Pn?bJ0n|e*uiL(p`718$@+G%Gp&tt@Q}&K(OX9MI(clVP9W?pnBT9_Im`N8j+AMQiG7%s?'
+    '-6_+s!jo((?%4ac0v?r2r?YjLqykoB-Z+&@+*Q5Iu;^)Y>6-#;@Pkh0_^wm=7!{}NI0{}p3jK-PnuV^p&~>s2y5Az5Z(^b4)0xdvd4|jc&&8-iTu3$1YL_b*%|_H1M#@dX2S29%`)e8;KD85oMfd0G'
+    'Ktgah0=%{@1uT)jUp-%p$~<S}0UFgBEMI!W2s!P}GgXC3mq_CLd&xfTH(x6t^B#m2gw8ES3se!lec14Qs6VdnSHfaMn!=2_k}8o(zwbMa+x>lh*Gj3}pxqnUyW|PrSH9=M<~}F1A4PWlpcc>=`0sX('
+    'J#MM4Q16$Xd`HFt28;2=!mNJ3_r+STQpM52ow$Io6HAaS_Gh>KXX8+AS>BV}g?>USMK&rL<^<Jfky-UilqCUt63?<Ik7$L7a~>i(%1;yRQWkSLp?IV^um8H9ucX_LAX)bPk(^CHeEf*IEvJaBCpb<^'
+    'Rp&_NAus1<R&tQd%NSKbofhR3Mc*@McLJ?vdZxFS9&|B4lWLu<oylu*t9GCxQ&Z&7gxHRKG7u|pGd5j#YBojU%8%X&ql6Z1Y>h&is*^VWLQ^ufMfRUWdm$H<c%PCZ)qI9%viH{?X8S>9rXWms7J}&o'
+    'cG622_o@z^rva=%-3KQ6kFqm+G(Pna>lb_$+o(rSSfMGJ;o3yL2sAgaPCDX=Fb1XjgE}>x969KrhBrDiI+UbB3u>k&YPw94Hc3;wf<X;G=7z9B1^9jNTpU`14LU?ukm#7UAYa*-PIyVFXN#nDSy(|h'
+    'TArTba)u)6>mAq9EoX<F?x%fjml$j{34jC$ro;p*8f;jU)#j(TefBb~T$G{CpH8A>3eqN}#kmE)dmuKXNyfP;_aY!kdiAcD(F7HEM9JLfXuI(=r%OUGY9xvjP4g+LvD6UJ4yZDxKB+XTg1nR3L%m!O'
+    'uOe2a=EgiSmn-VBB;{H1=+;=J$2*MJ-l$M8OU)Pua`cYs;hp^IP@9j^GLvfz_uPZpWhPH3UcQ6Aa)c9ogxLs_O{FGBF7`w8kOZ>GNEMmQOr1m&3aic)j<0|#S{zm)ds~?O<BBX6=JU~%w^H1Qh0wUa'
+    'H0&b=B{ChDDaE*jK8Q44DZiDw!i%Kv<1-q=+u9;k6t$1nn<fLb7eRCrBFM^V#|c#;jQ=WIl=~?TeGJ8kw884HlZp=I0wUQU<wH>IM+NxAP=6D7<Ac<AuXd0)QVI&~pbIF%`bG#+r-n_LuEx52!q()a'
+    'ec@t*H0cOObzmiD_x0;^!c<mfT*TjMD0IlNmtwgF)f~Z~VU=!1_bIexc%yG)EdAEmqXaah#HA)K<H|0K<g3tF`L8qB<IXBhYQ%oWx<l1}xVtP>BNvlD`+kxJ{7wl?JBOCF>ku~g&a4bRPmB>nmh!hF'
+    '{SPqq-!!Eu2#K*fD~+1e9u+b(jA36=G#@qB11uwNtsCg!FD(z7|I-xr%8A^Y&)I7f48h>TtqSbopXL+F*E}8)TpHN8;Pnm*Cr863=X<gsG<h}BInWwo^=^2Ok%Ei9y>1qU&P=b2y*3E15Xx?#s367-'
+    'DeO2dNFg~oNsN!Tx#-@gkh<uh@huL#xEgHoHnc`Vd2fRl0$S^4!2z3?4^pk`#n4KG$H|E9j`VMaThMO#uEfndCciCXd_jbGzvP#uS;`EZ<oxlD0=_>bJRU#FyQVanP$QBXU!miy@i5lpw>?spZ?L+U'
+    'eW@I-9${=-CkeEWI})&FxOan-j1;5@^j&BHV^M<)Hl_Dx4i^g|`eM~&lTQ1>B0@JDzfJwB1ji?cnbuPz?GCX{60pNSAgmS81zJrQ%ShA{8$Yh(D_lirLoPU;7sW{Udt)>nsaW8~6ev|mJ{1mqg#8D8'
+    'rESd=Y1#8EB2)51ENvs~6P0yGI&n@z_VV^5duCB}B}7XJyEPjKGZCF3sFAZS0t~)h5mcA1bCqBV0xKh)+DLA*BEJHJJrxn33b2mqyB`IN6_fX&2|V&_HugEFK9IGFv4`XzNPwRRS$J!*4<H08d?$~B'
+    'enNK%ci=g^1fG)y1S4TDZ_0*I=qE^YTmEuZNoOB1MQLcTAr)|k$(4+eXb+mT96eFM77QVnWrFU!{)|(ibmy?82K<sTrYKD0P^QBWfuu+E*AR2)=gCm$dJiR{Bfh!{h1l|d=G2MU%$C?sJRq=%n%2#Z'
+    'E#N3)Z2Wve*d0iS3Cj*F>=RNoub!%qS0HXOP3>wx6e2cALH2{lY9a&%L43pzdOen!!5CY-WIN3upQ~?Zq=S~H(3nE`<7_y#w(5}WH*7EpSr{K|S{_;&u*EufJbW>C@v_9|b^|co0(-<ie!E1<_uJME'
+    'BjhV0ai1O0j(6-gOXa5K$f9Og{f({XZNhjOa~hDT80QC!p|E)vXsO+9_2X}hZyYCf1FgJP$bZ@oD_&l83LLZ)B{0w|-4PPOehVa#^5O52f6R)n%=@#PRkMB~_;ttdjqbP$YIgWT1@US<+@2NJafub<'
+    'vU;jXZ94=Z>Mb?%(}*5S|HE}pm$AaBgUhJaMN-;{&_`rtEpaHIR+{DvCZr!TubpHon9CdrbK0F<v`@A+&$O(t?r8xV`~)|_`bN4ODzc9Yw(pA^1*x<c^>z+VjaBgVy%-;KwpLG@x)13)`&)lR(DhN-'
+    '&;lVb%(oaj+o{-GffAUk-y3Z&XnWZ?Z?0rsHpXFbO12`M+qAD)$=mdi^J^EnAeg>{4YaYERj4hc8zhsCBuDQtU60Hx31Cep$PBT~l<#;6)&s>ULf>X~VR}=p3aM@OLx2!j+>)+Z%s69c?n(lCQ$ak#'
+    ';$}rnZc5WpDvV@6C+7K<Dtc>)s@*A!S()G=PPVDC6aSF}XzULg<z9;_*RVY^N6^|YJ8uTvj!RDy0b0f|n50P?HI;_jl9<6(oE}jj!{mMAqU<;l<3h%4L}K+IQ3J=Yu%2%`4NIUECTsN=b3^v-R5obH'
+    'TClZhidRp<C*DcXJ)y~jy0$~uq5#$PfF?<BA#B023@drjv=p;C!-+=)9clmK3>-GagKX?cnqzyw>8JJB6j#${=>VD3^&BKUV&i68ZagpP%}UzN(beUug><GQA1IoU$<|B;ceXjgypsY*2%7@d{o^>E'
+    ';tM?}T8v|Kk~d@67YcN9;nR?BYN5f0?A0~Eu<o+v>3r{q<U#1UVM@?=4pb;Q--ZOupw@IIav%*F(C3sNS0e|UE^r7=1xkmY#ueFvozZO)8Z0X7H{l&q>V+|`5w>d<f!-?FshQYp=PYuCI0Fd(p>xkp'
+    'n6DouO3rY60rB2Vc;0It{9Vx#zV_=utjLOMA8OOemd)r-Ha?i>TJv0Gw>>8|Y_I03prsB=IT#_2C&f$i7rrsWpxD&tZ9$J2f#w?aQ2E|jXfIHN49x>_Q>UJ~1DMY$9g}afR-Mah9w1N{H}d`Is~*<('
+    '8f|T*9K0v^@sl7HJVd@w=}|to=5IPgC&c>D3A;jy2nhh_a$6ap4Ubc8wBbJhv9X+NX^&FQ$9Xt}mXB-0g8&{^h5u2JD$v=L!D(lQ6IJ#IBS!KcSvRd@$YCkocWcO+1SrPyH3I=m_|U9`VmBOK%zlrt'
+    'TQY(kGIDdCh3`I|uUNyx#%j#{jd@nKg2~ikMn2+HcPzn8qe0`UvF=|n_FhEHA1Eg-A~C4^nBqQis*Kr@F;)h3hnyiz0oTd9w`1oR648-c)Btqm)WykoGJgWBLjdp7L!X&H-uJ-%1Xh?8xo_5BOTj?$'
+    ';ZM2w2R4Z`;SjnKGK*$mqvwL~qbgZ6hyqr~<*zJYK|60@tklBTxG*|BT!6OVZ%FDD$_@{FtJI6^EZ8~<Z;OZm5&i^PHcx{?MJ>ypqUpdOSTnHgZ!c{t=Kc^9qMqoPJ4nlV$THnq7{?d=ofGTEg51p#'
+    'R!|?~1r~TYe%X98%)&o9F?2n?15px~berpGSV#28F;s9Tu9e2lJts-9fVT5w(YhX2OL9vVZY3%utPDN;O9T5F;=(E?i;bGNN3~Z|$ks}hBqs^`N2t}dYSmwMU64J<Ea~L)cP4M3cuOLMmu_uxWqc<k'
+    'Zm)-Z%i&F_>=iMvZ`7~677)))wtWp0Z0^RL8g|3(faMTG@vg0`XIfE-P@$5{z(S|Qp>Ge8c9AGz(6yG*u_<G(6-HM5-_Xn&;!6wTi*JR0Ou8>K=Z{IJ4%1K6qa-X2zp)Jde&v(td?uZNY5E73b&|PE'
+    'WPI4t9|5kjx0xWgT6nVj9Mx<z-bkP_?f6q2IN1t=Qu={w15h-K6gFYy8QClNhj)v+PjN*5QTtXw?lXFiE|vtHZkw_dG2!y;HgF4OT)rh=z#g{MQ;gF=L>y;bN*ehkiPTUGi(`zYZ-w-hu)@F%!psFj'
+    '@|6kmpY~$u;@D16H8n&HBc2W`a=nK9szlBmdczi)V0G#>1KUfpPhS|5odir2OS}`9!p1KXRtTI6Rvge($=8z`a%Vm6bx~DsYk-gpu&ql7m!`|d3DV9Qn|{O|P$ym*#FkKR4A>3bov%><T?=h=4)d`g'
+    'ZW?f}2AF-QDQ4Q8uieU2>?zSlBh&lkq}8beogO)EQ`<ruxQJB3(V}kkmCk-9ykjvPZDBna9;!WpKn;0*psb%DQp%I<+Xv|OVz|byd}eD4!xTcgRS_P7dKm~E9>zjO-0|YS+4rZK{4>|J$ffccUW~iH'
+    'mZ0zRZCi7d|DP^>XzT13xua`Pm}OZfo&bW@Ee3tVN7C+u&g=NtyKww7(oC8L`Sd_##~74z%TY@ul0;L-5t9~c+J&)eVQ4iuuW{qwLZP}pf__X7a9)qjXDgi1IXG$gjMp^DMxs4~#J0gDZ8~LCz0`kQ'
+    'F-^fBl4B`|$3jhujT~5-p@Os&E0Vn?8lsWW1KnGST;!(hNcKshi7c{FUoc>%qL(%WpOHbpH*Ru-gsa(#Y>}q!>AowcHiwLG1U$4fN8Q5aLto(}8h;_m_g~7>G*fIcPMA#TcA`66fsDcHbc>Pl3yOSn'
+    'a1KToc1n<kc!-)SnS*^XlI01#q`QM(?*NOqX<!7?`=J2)k<y_9kzafi->$)|saxXqNl7Ge*cz&~5pBny?Sh{GrkJuOphEM_!iLsMBjCL<033>roIHVO3g5}ratv*U0usidMnk|0G|m9xfG->#w=8>T'
+    'tMX%)mShC**4tjSrNHw;ka}|J;=NAx5%Pm!M%_K7Au33HWY{$1JuQ(+BzG)v&IQY=3UoUWlUx!V!>i6BGL4a7W^8sgljcW6rgm(0?sHj<PJmeX&Mi;8(dw)#=o0<?P%{riCR#XcILx*w?-_xo!cl2F'
+    '>sLd_^8qkcr~lXn{bS0cbUxHOa*lz9<nQ2J^@?JK`aFt5B2C)lhg`!^eJ1)!{{fz2G$WeOhyuhIA>Sy}G%*M?^N833qvcRhbD5|bCCsXr)pB%twj}wO2@1)c6^ugjC3#~vP3lHi-a^lxvbfZq)8ot8'
+    'Y-GUA7%0`Cm8a&!QvMR4zT@A-UDO@B0w!mL;}(RwRGM23O5juWOb;h_R$LGO7;JvQGIUEE_)IRckr~?!(Ru)W<x(S#;>&T<2B7X&VSAGW01e(FS&jame<SJM%XbF0GsD|xhL!XQk9V0ijj$Ows;gk`'
+    'P(r~#!p;&U^~efQ+sJ0>VEBE5BFWUQR69?SSW~)~ysLVan$oufrfqUKPi{wwf25U!>eMOg0g@<*Ru}9S{%I?a`XeOmbrf^RPxesl>_pQ2z}V2)LY0FijINk-S?Q#6kBa7*L6ZvMw3@`Af7(OJ;+E6j'
+    '-_4ya=$P||a>yVQrG=(ED0oo*L|fFjF*Vt;FFzthTYsxe!NJ`qly59%LlA7DaYMz(2s;w)!g!!=a}3N_p`cqR*hLq!#D^ja>yIDl5N{M?sU=U*jwy9lra+UX&XhjO#kb{e*_k`opV)oBzG;k)L^?LM'
+    '&T3DJn@jmAEi|id4J@cdrc+C|qJp5T-M;=fef418&OpRMCT|u=cj0m4#n|05+moyW8b%9fokezUlsd&WtG37!M(CD#9%}kFr;_KfPCnh+=+CPFdZUTJgA)(W!l5!FyRzKz(IVBEgQOBJdX|$jdtR_`'
+    'XFfF774BEj;6oQ;kjps<lQ7VCJg@Kmt}>E$NmBq6R~nJrk)9I^uuIj9tlev_p1U5u7PMh1(c)o`q@5O90uL{HLg-c_oM*+MSws?<VY%N@@WP-mL5tfDmh_z=y9gFm<xWnW$mQyMh~4Yp1-aY^urEpc'
+    'Dli|2W&*71H(In`0q<XYP=r{9r=-ON@4=03PjZYhF2+btOBN(C84)<F#E~kpRgZ8$zEX$Lv?7$M)^JmuY>{{g#z1*w9LBB11`nv>*l@p&=Rq+4E<$hLMd+1%LyxM-RNNZ85?UlKNHrWN8dWYpKHwf*'
+    'fr0d&qq%&#m%gv$`lH0XLr74LX~0v-Fy2ILU!;3`8C5hjq|CVkl#?0d(9@#@)V=3~nag)IF6h+%pRUd=Npc;Bp<D3=9AWCMxLcdWPf7$pR{wR(-0sS9+7=(c!AS5Ht}fpe=eSL@ynOG?H1@9$PRGpy'
+    'taYKppt4bHV5RaAI7Rx;x_{<g-Tov<0jcZvT)cAq3mE8d4F94pKhKfT<~iA0OIfi)Ye8Y2RNwniGh~@a!)ZWU;DVw1mkMZOxSKmW)Y_ofhs;##*mdi|wby;$0j@0~z9q%;1hCjp^&?4_Ty9<9`(8Qk'
+    '(2Ka3<qM*xTAHr#$>dC7tZrg2!KZm&5&lZ9;$o)+>{k`@z#MR(=jwD{4HhmSO!fPgzrS^lG#2Y=GgS}?M48cB7}PMM;O+cIj-<4$yAwJ%uml?2alSd9!m8fP=T7fO&T>!}f{GSyN+3nECxSqI0JNWo'
+    'v%Q#!-}5qVX|K>*3!SHruGA3-OoF%FsU0uu%(@sUsi^mv;soiW-3Q~`%j26-k%%nIroH&%Je~-5+2@+?^UMDFUv-fS9duXQSwbCnu1~!;(oxe!MjH*NAn1CFeQv1pBM#N!?9iSX`=7$jNmw>|aL>Iu'
+    'ivN{QlExmfmLy(|5L4e5)ZBFAu}@+?PlEWM0>e3TUS_|=on2Ayx5Q5N`FRN!Kzlgkfh4L$dM=zM2)QyNChrRsY+~R*GX~U@eXP)trYLP$^^|v<TyBZgbO-fPRp6xy>JS%R==odjCWX$q@h!nz&_Ru#'
+    'QKm#HPs-IY2-MU$<c|d1`x3$&5Y(2)#WivbhcNsf?%w4eX2uAKP=gQpy{$J9>OtQO7#zTF(R>GN0W;We(6e^Vwj65JITNZhP8t&MhGGtweb_iTZqS=GoucDmg?leVvWC|XsJV5avWZVaf{zWRpH-9e'
+    'b1nBf?4gPTDvWYLa-aFvB^{@&e{u<hB^;48_f}arKE0t=@_4mB;faKce)_MekrnB8D_o=}hS&~d@cp{JlzRB-05yryX|=zb0&P3SU+1u`lr$r{k3C7^6$UmQ*&jDHk=^<?6ETv>+Vgk9C+%`WTBE<n'
+    'x6&gjWL^01=8x=n)NdhS?~UQKF%)a@a9;7A=IgFyCiYCK&G)a8dj4UIrmV6mg1(``003)49fa}s2Nh0_xzZOpwjB@{W<hF}v!&Ot9h4ZcZJKyi=NCi}j?EMbw=^80W7~2#4zc0y3i+Q3f+B6bMQFx|'
+    'X>f9+;5*n!`_JBbhYiX!4bx<6gp7+NxC~r1@!Y3M85sk<q+t1JN4^6i9i;~Ve$a+Aq+Z}U_O<qBHX5QHtI6wX1k<jpQX2YAZn>Z30*%gOrQp`oHS~WX&!WV9tB~9uruyg!t*3)u!dZWN(gjCXf^qj*'
+    'HAgcj0VYk~J)$)l`QG+KcE@~3e6i1oQxFlUuN7Y!k!lZiidAcf`y}^p(t!xrd3bL6O}C<;rvIg>tD0r;NQc3)xVYri4l&E_BH#8#4baIVy=TrK_?SiUJMnQlPCrLG7(*Rq=CULabyQT`*3Bq6!sjOQ'
+    'N34p576}?@lu9<{hcjVH*gmPb=`_|C$o|+lj)ziyW<wu=Rk`zROFEt}j4?)^c8K6aq=}<`Q0Ov!lrs5;aj)}f8EmH28Tqgu?@>_b96r_2Z1mD@75nvs!kR2wUks`?-TimW*vm~-F1y7BgmMw9R2rN|'
+    '{;rBIc9{q&CIP-XmQh9DQ@=*WUx|Er23w(QqaTR3xR=(KI{2$w`$4~r^)2#dKS_{Fe*QkqoLew<OAW-3)fh2vd138~m_+M|)Ne9X8QLCvb1U_Kg>tScY4!4a(5WCH9)GY<&I~HEh(obN`g$WCQN+b$'
+    '!U~&Zz#zMXikqq=z3M`u!NR)A6);@~OV-a915u-=!MKm`fUw&SWH=RMZ^r1C6&i^lai4v}aiJgd>S#XU+(*vP%jMbk{2gC=T_i=VWy=22QPxsE6Q^;DMYkD${9P_=3KD$yY2{DQm3@KNL?iThBtoGd'
+    'yy1mT)v`@D7sOFNuuJ0xpU3c`Y{kCV7s=>Uz1BnjHn8-$&sAl{=nT8bWX4*kQ9A=Httg2%_5}W_2Gh0ERoO%IK%%=WfL)s`SW5sEaJA2j7dLa@-=Y>rd4dKO&=z!-NXySZ+$ZHr2^CYxE5ji-JrS9C'
+    '8B?j$BhD`k*glrW7K2*)$r@klgZ*3wUv2v*Y{c_o>1^~p3@v=54Vvn~DSYGCvWVYqN%H!Z<e2BQU<fCS1e0KWt_W6P3&ivn0|QuELMtAic|YS;w4Ij-@GZPr8B4%A(*k?RIn1gi)vpemw5qzXrdhv('
+    'DzbqdkK~q;)`-JWJhlg?xcd?XoqsJK_dWg?A{xwCWDZJ$mDg7g+)eY8V-{^aEaXsi8Jh}5k^7yw(hH!|W73(h)?@uQwBQp$^V1N%WxPO-G_R4svlc@=)(6_WS;k=W1f=yz(vGL3|7n6L*JJflsSDEA'
+    'Jt+73D7p?5aM7u;j}^VIdfBK`IUP-D!(@g*x^^|Hho*V}tiK{5ExxP%2Ki^N7amx${m%N`+&U(|xm9iEs{m*V@#jljDL$&^+ZB3NQT7pQmAG1Hn;UudjR}Do2n>WX4&0gz5A@;?9*x;f9t^<;W9hXp'
+    'X<-zg7>c%@RP|bX<B1cmq{<;TOI2?jNh~RcaA`Z2<Td3_Ft$Y}+c^%HlIQULm`{l^8!ggS-0hdMslQ}7FC337RKbhGg+Vu;LS}nZ`h<N{PHNEkMIbjfX<6ZHqFoIhR*HUm*#Xy_qMpJP<|D2O9@Q|g'
+    '6QZAA>!cLVgpK*43^&Ry(g!Z4xF@-xV?`y5NyG%WX0Yp>Vj{42+@W1Pn^GM)0SU$cFWyMX-uXum4tWo>2Y_XkKa&N?$*HloB<1cA7F-|BMYZ{PA;>2d6@KU`&HwTabxOCu6>UqqsG<2r&1M`<hZIb2'
+    'nD$j=%YLc`JAJJqrUI$-UwEa&=u{d5#5ztgZ#&&9Aj~b94HpF?UXLhAum%Mb_IaboD{?DtU5sdh^=N(Ho|FN|ZTUwB!9Y&HONrvk6!n+e;4RnfCL+%oBCq<BB#4E6@S9tH<Hp-`zv6V1@%`O9R_y*i'
+    '<0oGH`z>0n17(I5)=N?AfhV#`9Tz4u%RdrUn0y1xn1xYD%2=K^93j|7X?QPFt5_C=hd#y;u8yL7s%Z%R0vTvnynQr?gCX!?F@VgPMw#uD7QhwI@QR;?^(<QYtY|eFzun4n@}r8hb9}$J5f*24Ju`z^'
+    'i;TsS_q&MT#)++DO5cM<VL~7Jn!r$K6B+&BFO!0N+Z}e%LdfU#uVPZWJSfsO&QQ_HmGE$Ny|gN0IA$VAiP@kPfKLh}-n9-*IG64w>L;}5TmERsHTdIS;knF$h#heZUy7Q+M4;eMVxl@=_>j}AJPoMS'
+    'kzyMz3~`DxHw^{i1XKQR5`eeA3ElSnNuf;UPAYV&Qp5^ej3reJLkhC_C*h_=z}%P04F;OL82C-7JdCn_qqbrsvJJi0HSpK2cCh_Vw}7)pfy-Y^(j_)4A8#ris#8-b-uW}xM)7>pzCZQ&dRg{~o7mH&'
+    'E%HA&f;Xio{xN}SXiaTp4SAi?z9*lW&0TFpLW9h(O#!`U=65?5nBTnzF=jq4?8mf}*aCZ)$E+|d1w|z0F-=h-TW}}jS~fm<J|H&He@r*b{6oLl+JltA=$szXGv=W2%2mo#o6w6Dm@r5xu&Fhe7_{z#'
+    'TJ}Y-i7}*%Cxj7pLa&n}V&{WcRjUw2O%1QGG~C{+L3Gh#Vz$@_ls`QDNXzXpu0`b+`2nSpFFTlRU%B+cQpSM`lhxHo*rbU0uJYKUQzS{Y1L>klj$aCU!XD~7qyLO6A=iJ#Xm6+$ns{$Th9k!&>u+-W'
+    '6fng~B$vOoBKJKIjw=Lb@p;J_@ya-DaZt`<rvR#dVe)tn2|eyuX>K~K4bGkJ1lFRAGN4G7;>Iz*^MFAtXb|fZRJln@=ENY+Sqkgi@jl0_aoI||<}07KikNF87?%1du6eMk^9tyW2VL~NLxnQ=%MEB6'
+    'JVx;+06Axl^{qZsBnAU+cS3tnRi`FeR|ykGi%H;%xW@W7>khZt_pdvF-kc@L-+02K;Rcg5@l*X$B=2n0_1u@t7tO{dXD0ZaDTR$(91i}99-I*!rxoGn%u$zbrRt$dnSNV~kBeu2-!6Q08_%I}9X0WG'
+    'g%3zDCpgsv!j1>hztTw+{K)7(_8ee2Z@wZ1ILI!pzxS>o7yyUN_FsGukkJVc!RQLKWG<=h^(+AhWspnkg~=|T8sfb}XKLe%rT@E6FWkLb)WlWB!X)Vxm=5|{Xik>bw*j?#1G!cr55A=_pbux--xC(U'
+    'Hg5cu1Cs+00JQrS+}TR3s?$J@haR`ea(mA3wOJzAc?*6wW@oxo%1Y_tE%fa(GVzlB0+f*yBkeJVWj-n1h6Zj!?Nsqj%bv8&x1hrrn&YC1XFPuo<4}tCGGy{HxcLhzbEBG<aeh7i_z8@8W_$h23H#ai'
+    'Ew-t}-K(7<EraTaFM#t;l!7UB(<Lu_cG<J?i&=8icG-|?%2J*2=3R+%v=bM)#t5p#Y^mfO?^U0T5EAI7^M0XV%%JZoA|VI!LJIN&8~iZF2c3<2PgI`3;H-E#E=MZUyHXI^*ZHKMzi@PXhnHD*o9O|V'
+    'yq^byTc|u#JR;D1@fa}BRpp2o>F|XfL`SN9PzB6r_6-j*IUPlbBGG?*3caYLywP&lL(p5~1w0^;Z=Hp>S&Ad-szFkcwMj9QEf1aHcx*VV@JPhIal-<+nGn<&1hB$QH08VC13$SK#B}-hHIx&CQ0Hec'
+    'U*e1mf~e{}@s<>S-crDsVCT{FV-9#ddHSa|#5J`sQCIM4xP|Hnm+Z5oMZx-@C&+PZH961~5n={mx&hHf@tkpdN3oPLz@=%%F@t~r#waRslxO#fgB_pF*v${B*^_6zAdKNPt@Ns%YMk~hq8hCz!Oq+p'
+    'aMu2PZBF5}h%d<-lV|!#(xjjnUu2MffS2Od#?X~1Gm?8>$|^;MQAb!XaOzw>4<RH6#zy0j;xzeZt~}}zVr}ij4j5_94KY9qetIPCwm{k8HCzfjc$0C<=Ys81&i*ziC4oC;2$9*q;=8VLHGKMi3!Y0-'
+    'sut#)g@A$<<oAJOi~ywCzgQ!a5C6WE&Sf}cz~2%3hdZW8_r(5}Y`%>w!23k`4UEIiQmn8RasAP>`(mQ~g0y=<M(lkeVYtO?8`*0wpq{~Tz?|ypaN0Tw^tNh9_q&vWJX1Hk01!)b7dYEFX<NDS*DKWT'
+    'A?J+Hch~%jw)s+!u(^iw0ME++Cy*B6mwms~J51xWl*i`1$<F1NXDr!@1g9-zaWq0tStRNcBwRyDLA&SA(3^uxE#4G^>TLNr1dcO~$8YPiPY`|oz7|@;juK6|+|UyFaQRGJu6XEF_w7Tb#o}E2e1OKF'
+    'P_zW+q3G*=-rD{Ey$aV&AkirtZd_x+?;;(7d|fqdf$qflqq)V(wH2KHZPtwsA2c1$EG?L0oL=$XkLL^6NdQ~*dJj0S>-6jzKJUN(%f5`TuZ7_pvc7R+^<$)HhryjV)0<%|X!3tI{QpK>XC+m?H8EDQ'
+    '=X)}3YzBh5rX8_#11`9wkf@Q1I~iDLT$S_`wra^ZcK^+fS&Al>o}a3lM|UGg9e<eUr#1wZ2G|X}P=a(BCgBms<#Xn(C1DAIA@i6zMDzGJivGFsD6DwECIMPL!^!DApM;T8t8JS36r}QSb1hCJY8!VV'
+    'NK4fzR8o>8Y^n7L{?!CL!&7#M@>>j1vr40dDFbTrs=p=ZZbL{(Y0rA1h>M2DBy}FamPk`fYJSCOq%LJ?fsb*sCC=Rp@hybbJy?7zQUg?T`qs?KLt0f2?^k%_GS|DZH5z%9Zb1b2#E}J}_a#w!OYl!I'
+    'fV!E)3*=N=t*;>cJ@Z&g1ijcInlSs9LOs&aWNYIGMTfsg%9s2P`<a=FzS#Asd8!HoLISy>DdwN_K^aPib{YPPlyi?&%YQ%J=03;LO%@)(2Wvs0Pa!a$E>;WJuF&az>d7MXWevyF;l4sD-v7b!L1_9m'
+    '0%3g#z>xr(UZs<Alzp$LH9i!D#j-I-(W-RQU2;03ONZ=It}P|vF~u>~@Md}AmR9gkI602geg{Ljir8{gx?g6(C)DoLZMLX*_^3ZoS8ZgRM*qPujzO~clK-t{d8wuA451+mfv{mf8tog0q!}~&0}P#d'
+    'bP8n%&D%`AG;_q@eDFToRGM$vOPy<^c(Z|NuYk|MP%KW!u6?(RlXvhdFHK4t6zN^c!5Zn9fmiJ+L3)m1m@xw%;o;tJgALk7UDWBaGlsY0P<zQ00@-Rj@;x<LjI@*m5)DL;&2?6gork*R-=SaYu>w}x'
+    'EG1KNXo&jL-^ZGV7yqMpYe5%?x_VQPd&S!0^p9oNkr;JGJOo&^Y!AXpOP%8HW0u3K_<bjps*)6Z%AYE2<r~Pb_bO>UZ01)eo~wL>=`1C-<_aNHnQ)rlcL3_rLh-VnbvMnn?qit!T|eP6JS?upG{wVF'
+    'T*q4EHa|Yk+sW15X7VX3rY^D`nAm}qgQ)r8`;P93SEtr2^$Z+;v5h;h8*htAPQ`735xrfLcpdZXkqlE-TOr7tvEqk>r1;OQ)EfA0U(R(H=MMT=SL5Z3@H~2eUy-Ze-n56_0$b~R@DpmE)3YjVfzl`Y'
+    '3hK;-#!>f`y|9aH@|gKxn>0C0o4@-=_jw=bVwt+oWz@qJmL<O4kGA)@i>+|lOai^pD>FhqQT3%>v#)(If+-5Qs*FLxB>I%+b=(=Am6}`#<ileu+EJi!Xox-PcWy)5rwA`LDcvn$cC+zF4<)#o4?oWj'
+    'wtN467O8-q_*vLTHhq2PO|f^oZwd_r3fr+lAjUrb*|i4Sl85_~zHCP7)%gVF#-9E@`WO7O0rLP#-TwoAG<mo'
+)   # 都道府県の形（国土数値情報 行政区域データを加工したもの。さわらない）
 CITY_Z = (
     'c-nM*>3Y@1()A7bht!f<(tB;^2SW%LY=#U5f{B@jFd3V{Krj~rd)vN?uhv>stu2%9IXObR)as$S=Bkz#8#kBlKc1ZZ{r~D=SUb7<+w$S-qwS6VYpb=z-t*=975r$LwZ-e#i=C_dF|Hjwy>j%&E`FqL'
     'ZSnT);_CxG>DG>(TwCmaz>jWRJKlKa@3igO^4|I7_A`Iy=<w0Wlb8O^V&~tZtLymDr?tiA`Qsbw-of(j+aI4_o}B;sf4N>edi?j|@ukJbyL>pTEw^@;Uw7C?zqWX@Ve`O`+IrvF_h$8o8U6VDCx7&q'
@@ -3641,7 +4152,7 @@ CITY_Z = (
 # ---------- 画面 ----------
 TYPES = ['csv', 'txt', 'xlsx', 'geojson', 'json', 'zip', 'gpkg']
 MAP = '🗺️ 地図'
-PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense, '🔵 地域バブル': page_bubble}
+PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense, '🗾 地域マップ': page_bubble}
 title_bar()
 with st.expander('データを選ぶ', expanded='df' not in S):
     fs = st.file_uploader('いくつでも選べます。CSV・Excel・GeoJSON（OpenStreetMap など）・シェープファイル（zip）・e-Stat のメッシュ統計', type=TYPES, accept_multiple_files=True, key='main_up')
@@ -3665,7 +4176,7 @@ with st.expander('データを選ぶ', expanded='df' not in S):
             load(t, ' ＋ '.join(n for n, _ in got) if len(got) <= 3 else f'{got[0][0]} など{len(got)}ファイル')
             S.poly, S.file_id, S.msg = g, fid, note
             if only_region(S.df):
-                S.page = '🔵 地域バブル'
+                S.page = '🗾 地域マップ'
             st.rerun()
         except Exception as e:
             st.error(f'読み込めませんでした: {e}')
@@ -3679,7 +4190,7 @@ with st.expander('データを選ぶ', expanded='df' not in S):
         st.rerun()
     if st.button('都道府県のサンプルで試す'):
         load(sample_pref(), 'サンプル（架空の都道府県データ）')
-        S.poly, S.page = None, '🔵 地域バブル'
+        S.poly, S.page = None, '🗾 地域マップ'
         st.rerun()
     with st.form('paste', border=False):
         text = st.text_area('数値を貼り付ける', placeholder='東京都 120\n大阪府 85\n福岡県 60', help='Excel やスプレッドシートからのコピーも、そのまま貼れます')
@@ -3689,7 +4200,7 @@ with st.expander('データを選ぶ', expanded='df' not in S):
                 load(d, '貼り付けた数値')
                 S.poly = None
                 if only_region(d):
-                    S.page = '🔵 地域バブル'
+                    S.page = '🗾 地域マップ'
                 st.rerun()
             except Exception as e:
                 st.error(f'読み込めませんでした: {e}')
