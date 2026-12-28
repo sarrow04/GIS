@@ -1,5 +1,6 @@
-# GIS（地図）分析アプリ v20（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v21（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v21: 従業者数（経済センサス2021年）も人口といっしょに自動で読み込む。data フォルダに置いた店などのデータを、一覧から選んで開ける。置いた人口が足りない場所は、ネットから補う
 #   v20: 「近くの施設」に業種ごとの近さの比較（駅周辺だけ？に答える）、「人口と店」に2つの数の関係（散布図）を追加。OpenStreetMap の種類に、マッサージ・整体と鍼灸・接骨院を追加
 #   v19: 「地域バブル」を「地域マップ」に変え、塗り分け（コロプレス図）を追加。人口10万人あたり・1km²あたり・別の列で割った値にも直せる
 #   v18: 「密集エリア」で、業種（種類）を選んでかたまりを作れるように。業種ごとに別々に作ることもできる。かたまりの表に業種の内訳を付けた
@@ -74,13 +75,18 @@ GEO_WAIT = 0.5
 # 【道のりの倍率】何の設定か: 「最短ルート」で道路データを使わないとき、直線の長さを何倍して道のりとみなすか
 #   入れ方: 1以上の数字  例: 1.3   空は不可（1.3に戻す）。川や線路が多い地域は 1.5 くらいにする
 ROAD_FACTOR = 1.3
-# 【データを置くフォルダ】何の設定か: 自動で読み込むデータ（人口・駅・バス停）を、先に探すフォルダ。このファイルと同じ場所に作る
+# 【データを置くフォルダ】何の設定か: よく使うデータを置いておくフォルダ。自動で読み込むデータ（人口・従業者数・駅・バス停）も、先にここを探す。このファイルと同じ場所に作る
 #   入れ方: フォルダの名前  例: 'data'   空のとき: フォルダは見ないで、毎回インターネットから取る
-#   置くファイル: ダウンロードしたzipを、名前を変えずにそのまま（人口 tblT001141….zip、駅 S12-….zip、バス停 P11-….zip）
+#   置くファイル: ダウンロードしたzipを、名前を変えずにそのまま（人口 …T001141….zip、従業者数 …T001162….zip、駅 S12-….zip、バス停 P11-….zip）
+#     店などのデータ（csv・xlsx・geojson・json・zip）は、好きな名前で置くと、「データを選ぶ」の一覧に出る  例: 杉並区の店.geojson
 DATA_DIR = 'data'
+# 【最初に開くデータ】何の設定か: アプリを開いたとき、自動で開くファイル（data フォルダの中のもの）
+#   入れ方: ファイルの名前を [ ] の中に並べる  例: ['杉並区の店.geojson']   空（[]）のとき: 何も開かず、選ぶ画面から始まる
+START_DATA = []
 # 【自動で読み込むデータの場所】何の設定か: ボタンを押したときに取りに行く先。新しい年のデータが出たら、番号を書きかえる
 #   入れ方: URL。{code} は1次メッシュの番号、{pref} は都道府県の番号に、自動で置きかわる   空のとき: そのデータはボタンで読み込めない（ファイルは選べる）
 URL_POP = 'https://www.e-stat.go.jp/gis/statmap-search/data?statsId=T001141&code={code}&downloadType=2'   # 国勢調査 2020年 500mメッシュ 人口と世帯
+URL_WORK = 'https://www.e-stat.go.jp/gis/statmap-search/data?statsId=T001162&code={code}&downloadType=2'   # 経済センサス 2021年 500mメッシュ 産業（大分類）別の事業所数と従業者数
 URL_STATION = 'https://nlftp.mlit.go.jp/ksj/gml/data/S12/S12-25/S12-25_GML.zip'   # 国土数値情報 駅別乗降客数（2024年度まで）
 URL_BUS = 'https://nlftp.mlit.go.jp/ksj/gml/data/P11/P11-22/P11-22_{pref}_GML.zip'   # 国土数値情報 バス停留所（2022年）
 # ================================================================
@@ -875,12 +881,26 @@ def fetch(url):
 
 def on_disk(word):
     """data フォルダの中の、名前に word が入ったファイル"""
-    if not DATA_DIR:
-        return []
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), DATA_DIR)
-    if not os.path.isdir(d):
-        return []
-    return [(n, open(os.path.join(d, n), 'rb').read()) for n in sorted(os.listdir(d)) if word.lower() in n.lower() and n.lower().endswith(('.zip', '.csv', '.txt', '.geojson'))]
+    return [(n, disk_read(n)) for n in disk_names() if word.lower() in n.lower() and n.lower().endswith(('.zip', '.csv', '.txt', '.geojson'))]
+
+
+def disk_names():
+    """data フォルダの中のファイルの名前"""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), DATA_DIR or 'data')
+    return sorted(n for n in os.listdir(d) if not n.startswith('.') and os.path.isfile(os.path.join(d, n))) if DATA_DIR and os.path.isdir(d) else []
+
+
+def disk_read(n):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), DATA_DIR, n), 'rb') as f:
+        return f.read()
+
+
+def disk_kind(n):
+    """置いてあるファイルの使い道（名前で見分ける）"""
+    u = n.upper()
+    if m := re.search(r'T00\d{4}', u):
+        return {'T001141': '人口', 'T001162': '従業者数'}.get(m[0], 'その他のメッシュ統計')
+    return '駅' if re.match('S12', u) else 'バス停' if re.match('P11', u) else '開けるデータ' if u.endswith(('.CSV', '.XLSX', '.GEOJSON', '.JSON', '.ZIP', '.GPKG')) else ''
 
 
 def fail(e, page, word):
@@ -935,6 +955,11 @@ def in_box(d, pad=.02):
     return d if b is None else d[d['緯度'].between(b[0] - pad, b[1] + pad) & d['経度'].between(b[2] - pad, b[3] + pad)].reset_index(drop=True)
 
 
+_E = 'https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1&aggregateUnit=H&datum=2011'
+PAGE_POP = _E + '&toukeiCode=00200521&toukeiYear=2020&serveyId=H002005112020&statsId=T001141'
+PAGE_WORK = _E + '&toukeiCode=00200553&toukeiYear=2021&serveyId=H002005112021&statsId=T001162'
+
+
 def pop_codes(la, lo):
     """今の表がかかる、1次メッシュ（約80km四方）の番号"""
     ok = np.isfinite(la) & np.isfinite(lo)
@@ -944,47 +969,77 @@ def pop_codes(la, lo):
 
 
 def load_pop(codes):
-    """今の表のある場所の人口（500mメッシュ）を読む"""
-    f = on_disk('T001141')
-    if f:
-        return read_stats(f)
+    """今の表のある場所の、人口と従業者数など（500mメッシュ）を読む。置いてあるファイルを先に使い、足りない区画だけネットから取る"""
     if len(codes) > 9:
         raise ValueError(f'データの範囲が広すぎます（約80km四方の区画が{len(codes)}個）。9個までにしてください')
-    got, bad = [], []
-    for c in codes:
+    note = []
+
+    def part(word, url, label):
+        T, f = [], on_disk(word)
+        if f:
+            t, level = read_stats(f)
+            if level == 9:
+                T.append(t[t['メッシュコード'].str[:4].isin(codes)])
+            else:
+                note.append(f'{label}: 置いてあるファイルは500mメッシュではないので、使っていません。')
+        have = set(T[0]['メッシュコード'].str[:4]) if T else set()
+        got, bad = [], []
+        for c in [c for c in codes if c not in have] if url else []:
+            try:
+                raw = fetch(url.format(code=c))
+                got.append((f'{c}.zip' if raw[:2] == b'PK' else f'{c}.txt', raw))
+            except Exception as e:
+                bad.append((c, e))   # 海だけの区画には、ファイルが無いことがある
+        if got:
+            T.append(read_stats(got)[0])
+        if not T or not sum(map(len, T)):
+            raise ValueError(bad[0][1] if bad else '今の表の場所のデータがありません')
+        if bad:
+            note.append(f'{label}のファイルが取れなかった区画: {"、".join(c for c, _ in bad)}（海だけの区画なら、問題ありません）')
+        return pd.concat(T, ignore_index=True).drop_duplicates('メッシュコード')
+
+    out, src = part('T001141', URL_POP, '人口'), ['国勢調査 2020年']
+    try:
+        w = part('T001162', URL_WORK, '従業者数')
+        # 産業ごとの列はとても多いので、全産業の合計だけを使う
+        a = [c for c in w if '全産業' in str(c)]
+        a = [c for c in a if not re.search('男|女', str(c))] or a or [c for c in w if c != 'メッシュコード']
+        out = out.merge(w[['メッシュコード', *a]], on='メッシュコード', how='outer', suffixes=('', '（従業者の表）'))
+        src.append('経済センサス‐活動調査 2021年')
+    except Exception as e:
+        note.append(f'従業者数は読み込めなかったので、人口だけを使います（{e}）。')
+    for k in sorted({re.search(r'T00\d{4}', n.upper())[0] for n in disk_names() if disk_kind(n) == 'その他のメッシュ統計'}):
         try:
-            got.append((f'{c}.zip' if (raw := fetch(URL_POP.format(code=c)))[:2] == b'PK' else f'{c}.txt', raw))
+            out = out.merge(part(k, '', k), on='メッシュコード', how='left', suffixes=('', f'（{k}）'))
+            src.append(k)
         except Exception as e:
-            bad.append((c, e))   # 海だけの区画には、ファイルが無いことがある
-    if not got:
-        raise ValueError(bad[0][1])
-    if bad:
-        st.caption(f'人口のファイルが取れなかった区画: {"、".join(c for c, _ in bad)}（海だけの区画なら、問題ありません）')
-    return read_stats(got)
+            note.append(f'{k}は使っていません（{e}）。')
+    S.pre_note = ['出典: ' + '、'.join(src) + '（e-Stat）を加工', *note]
+    return out.reset_index(drop=True), 9
 
 
 def pop_source(la, lo, key):
     """人口などのメッシュ統計を用意する → 表・桁数"""
     if st.checkbox('サンプルの人口を使う（架空）', value=S.name.startswith('サンプル'), key=f'{key}:s'):
         return sample_stats()
-    if st.radio('人口のデータ', ['自動で読み込む（国勢調査2020年）', 'ファイルを選ぶ'], horizontal=True, key=f'{key}:src').startswith('自動'):
+    if st.radio('人口のデータ', ['自動で読み込む（人口と従業者数）', 'ファイルを選ぶ'], horizontal=True, key=f'{key}:src').startswith('自動'):
         codes = pop_codes(la, lo)
         if not set(codes) <= set(S.get('pre_pop_id') or []):
-            need(st.button('この場所の人口を読み込む', type='primary', key=f'{key}:go'), 'ボタンを押すと、今の表がある場所の人口（500mメッシュ）を、e-Stat から取ってきます')
+            need(st.button('この場所の人口を読み込む', type='primary', key=f'{key}:go'), 'ボタンを押すと、今の表がある場所の人口（2020年）と従業者数（2021年）を、500mメッシュで読み込みます')
             try:
                 S.pre_pop, S.pre_pop_id = load_pop(codes), codes
             except Exception as e:
-                fail(e, 'https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1', 'T001141')
+                fail(e, PAGE_POP, 'T001141')
             st.rerun()   # 読み込みのボタンを消して、結果を出す
-        st.caption('出典: 国勢調査 2020年（e-Stat）')
+        for c in S.get('pre_note', []):
+            st.caption(c)
         return S.pre_pop
     with st.expander('e-Stat からのダウンロード方法（無料）'):
-        st.markdown('''1. [e-Stat の統計データダウンロード](https://www.e-stat.go.jp/gis/statmap-search?page=1&type=1)を開く
-2. 「国勢調査」→ 2020年 →「4次メッシュ（500mメッシュ）」→「人口及び世帯」を選ぶ
-3. 使う都道府県（または1次メッシュ）のファイルをダウンロードする
-4. zipのまま、下で選ぶ。範囲が分かれているときは、いくつでも選べる
+        st.markdown('''1. ページを開く: [人口（国勢調査2020年）](''' + PAGE_POP + ''')・[従業者数（経済センサス2021年）](''' + PAGE_WORK + ''')
+2. 「地域」の番号を探して、「CSV」を押す（今の表の場所は ''' + '、'.join('M' + c for c in pop_codes(la, lo)[:9]) + '''）
+3. zipのまま、下で選ぶ。人口と従業者数を、いっしょに選んでもよい
 
-「境界データ」は選びません。経済センサスのメッシュ統計（事業所数・従業者数）も使えます。''')
+どちらも「500mメッシュ」「JGD2011」の表です。「境界データ」は選びません。''')
     fs = st.file_uploader('e-Stat のメッシュ統計（zip・txt・csv、いくつでも）', type=['zip', 'txt', 'csv'], accept_multiple_files=True, key=f'{key}:up')
     need(fs, 'ファイルを選んでください')
     k = tuple(f.file_id for f in fs)
@@ -3079,6 +3134,8 @@ TROUBLE = '''**地図が出ない・点がない**
 
 **自動で読み込めない**: 公式サイトが混んでいるか、場所が変わっています。公式のページからダウンロードして「ファイルを選ぶ」で使えます。zipをアプリと同じ場所の data フォルダに置くと、次からはそこから読みます
 
+**よく使うデータを置いておく**: アプリのファイルと同じ場所に「data」フォルダを作り、ファイルを入れます。店などのデータは「データを選ぶ」の一覧に出ます。人口・従業者数・駅・バス停は、名前を変えずに入れると自動で使います
+
 **どこの場所か分かりにくい**: 「地図に出す名前」で、駅名・市区町村名・町名を選べます。メッシュの表にも「場所」と「近い駅」が付きます。小さく出ている名前は、地図を拡大すると読めます。すっきりさせたいときは「名前の数」を「少なめ」にします
 
 **住所しかない**: 「住所から位置」で、緯度・経度の列を付けられます
@@ -3655,7 +3712,7 @@ HELP = {
 - **周りの8メッシュも含める**: となりの店にも行けるので、ふつうはこちらを使います
 
 **2つの数の関係**: 「働く人が多い所ほど、マッサージ店も多い？」のような問いを、散布図と相関で確かめます。
-- 働く人の数は、e-Stat の経済センサスのメッシュ統計を「ファイルを選ぶ」で読みます。国勢調査の人口は「住んでいる人」です
+- 働く人の数（従業者数、2021年）は、人口といっしょに自動で読み込みます。国勢調査の人口は「住んでいる人」です
 - **ほかの店の多さをそろえると**: 駅前や繁華街は、どの店も多くなります。その分を引いても関係が残るかを見ます
 - 関係があっても、原因とは限りません
 
@@ -4308,33 +4365,62 @@ CITY_Z = (
 TYPES = ['csv', 'txt', 'xlsx', 'geojson', 'json', 'zip', 'gpkg']
 MAP = '🗺️ 地図'
 PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense, '🗾 地域マップ': page_bubble}
+def open_files(files):
+    """[(名前, 中身)] を読んで、今の表にする。2つ以上なら1つの表にまとめる"""
+    got = []
+    for name, raw in files:
+        try:
+            t, g = read_any(raw, name)
+            if t.empty:
+                raise ValueError('データの行がありません')
+        except Exception as e:
+            raise ValueError(f'{name}: {e}') if len(files) > 1 else e
+        got.append((name, t))
+    note = S.pop('osm_note', None)
+    if len(got) > 1:
+        t, note = merge_files(got)
+        g = None   # 区域の形は、1つだけ選んだときに使う
+    load(t, ' ＋ '.join(n for n, _ in got) if len(got) <= 3 else f'{got[0][0]} など{len(got)}ファイル')
+    S.poly, S.msg = g, note
+    if only_region(S.df):
+        S.page = '🗾 地域マップ'
+
+
 title_bar()
+if START_DATA and 'df' not in S and not S.get('started'):   # 最初に開くデータ
+    S.started = True
+    _w = [START_DATA] if isinstance(START_DATA, str) else list(START_DATA)
+    _x = [n for n in _w if n not in disk_names()]
+    if _x:
+        st.warning(f'最初に開くデータが、{DATA_DIR} フォルダに見つかりません: {"、".join(_x)}')
+    else:
+        try:
+            open_files([(n, disk_read(n)) for n in _w])
+        except Exception as e:
+            st.warning(f'最初に開くデータを読み込めませんでした: {e}')
 with st.expander('データを選ぶ', expanded='df' not in S):
     fs = st.file_uploader('いくつでも選べます。CSV・Excel・GeoJSON（OpenStreetMap など）・シェープファイル（zip）・e-Stat のメッシュ統計', type=TYPES, accept_multiple_files=True, key='main_up')
     st.caption('駅とラーメン屋のように、ちがうデータを2つ以上選ぶと、1つの表にまとめます。後からファイルを足すと、付けた列は消えて読み直しになります。')
     fid = tuple(f.file_id for f in fs)
     if fs and S.get('file_id') != fid:
         try:
-            got = []
-            for f in fs:
-                try:
-                    t, g = read_any(f.getvalue(), f.name)
-                    if t.empty:
-                        raise ValueError('データの行がありません')
-                except Exception as e:
-                    raise ValueError(f'{f.name}: {e}') if len(fs) > 1 else e
-                got.append((f.name, t))
-            note = S.pop('osm_note', None)
-            if len(got) > 1:
-                t, note = merge_files(got)
-                g = None   # 区域の形は、1つだけ選んだときに使う
-            load(t, ' ＋ '.join(n for n, _ in got) if len(got) <= 3 else f'{got[0][0]} など{len(got)}ファイル')
-            S.poly, S.file_id, S.msg = g, fid, note
-            if only_region(S.df):
-                S.page = '🗾 地域マップ'
+            open_files([(f.name, f.getvalue()) for f in fs])
+            S.file_id = fid
             st.rerun()
         except Exception as e:
             st.error(f'読み込めませんでした: {e}')
+    mine = [n for n in disk_names() if disk_kind(n) == '開けるデータ']
+    if mine:
+        use = st.multiselect('置いてあるデータから選ぶ', mine, key='disk:use')
+        if st.button('選んだデータを開く', disabled=not use):
+            try:
+                open_files([(n, disk_read(n)) for n in use])
+                st.rerun()
+            except Exception as e:
+                st.error(f'読み込めませんでした: {e}')
+    seen = [(k, [n for n in disk_names() if disk_kind(n) == k]) for k in ('人口', '従業者数', '駅', 'バス停', 'その他のメッシュ統計')]
+    if any(v for _, v in seen):
+        st.caption(f'{DATA_DIR} フォルダにあるもの: ' + '、'.join(f'{k}（{len(v)}個）' for k, v in seen if v) + '。必要なときに、自動で使います。')
     if st.button('サンプルデータで試す'):
         load(sample_main(), 'サンプル（架空の店舗データ）')
         S.poly = None
