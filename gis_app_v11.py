@@ -1,5 +1,6 @@
-# GIS（地図）分析アプリ v19（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v20（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v20: 「近くの施設」に業種ごとの近さの比較（駅周辺だけ？に答える）、「人口と店」に2つの数の関係（散布図）を追加。OpenStreetMap の種類に、マッサージ・整体と鍼灸・接骨院を追加
 #   v19: 「地域バブル」を「地域マップ」に変え、塗り分け（コロプレス図）を追加。人口10万人あたり・1km²あたり・別の列で割った値にも直せる
 #   v18: 「密集エリア」で、業種（種類）を選んでかたまりを作れるように。業種ごとに別々に作ることもできる。かたまりの表に業種の内訳を付けた
 #   v17: 「地域バブル」を追加。都道府県・市区町村ごとの数値を、丸の大きさで地図に出す（緯度・経度の無い表でもよい）。数値の貼り付けにも対応
@@ -393,7 +394,7 @@ def read_geo(raw, name):
 OSM = {'スーパー': ('買い物', 'shop', 'supermarket'), 'コンビニ': ('買い物', 'shop', 'convenience'), 'ドラッグストア': ('買い物', 'shop', 'chemist'), '薬局': ('医療', 'amenity', 'pharmacy'),
        'デパート': ('買い物', 'shop', 'department_store'), 'ショッピングモール': ('買い物', 'shop', 'mall'), 'パン屋': ('買い物', 'shop', 'bakery'), '服': ('買い物', 'shop', 'clothes'), '本屋': ('買い物', 'shop', 'books'),
        '家電': ('買い物', 'shop', 'electronics'), 'ホームセンター': ('買い物', 'shop', 'doityourself'), '100円ショップなど': ('買い物', 'shop', 'variety_store'), '花屋': ('買い物', 'shop', 'florist'), '酒屋': ('買い物', 'shop', 'alcohol'), 'お菓子': ('買い物', 'shop', 'confectionery'), '自転車': ('買い物', 'shop', 'bicycle'),
-       '美容院・理容店': ('サービス', 'shop', 'hairdresser'), 'エステ・ネイル': ('サービス', 'shop', 'beauty'), 'クリーニング': ('サービス', 'shop', 'dry_cleaning'), 'コインランドリー': ('サービス', 'shop', 'laundry'),
+       '美容院・理容店': ('サービス', 'shop', 'hairdresser'), 'エステ・ネイル': ('サービス', 'shop', 'beauty'), 'クリーニング': ('サービス', 'shop', 'dry_cleaning'), 'コインランドリー': ('サービス', 'shop', 'laundry'), 'マッサージ・整体': ('サービス', 'shop', 'massage'), '鍼灸・接骨院など': ('医療', 'healthcare', 'alternative'),
        'レストラン': ('飲食', 'amenity', 'restaurant'), 'カフェ': ('飲食', 'amenity', 'cafe'), 'ファストフード': ('飲食', 'amenity', 'fast_food'), '居酒屋': ('飲食', 'amenity', 'pub'), 'バー': ('飲食', 'amenity', 'bar'),
        '銀行': ('サービス', 'amenity', 'bank'), '郵便局': ('サービス', 'amenity', 'post_office'), 'ガソリンスタンド': ('サービス', 'amenity', 'fuel'),
        '診療所': ('医療', 'amenity', 'clinic'), '医院': ('医療', 'amenity', 'doctors'), '歯科': ('医療', 'amenity', 'dentist'), '病院': ('医療', 'amenity', 'hospital'),
@@ -511,7 +512,7 @@ def osm_query(pref, city, kinds):
             more += (f'  nwr["cuisine"~"{c}"](area.a);\n' if c else '') + f'  nwr["amenity"~"^(restaurant|fast_food)$"]["name"~"{w}"](area.a);\n'
     c = [re.escape(q(x)) for x in re.split(r'[,、\s]+', city.strip()) if q(x)]
     name = f'="{c[0]}"' if len(c) == 1 else '~"^(' + '|'.join(c) + ')$"'
-    find = ''.join(f'  nwr["{k}"~"^({"|".join(v)})$"](area.a);\n' for k, v in tag.items()) + more if kinds else '  nwr["shop"](area.a);\n  nwr["amenity"~"^(' + '|'.join(v for g, k, v in OSM.values() if k == 'amenity' and g not in ('交通', '公共', '遊び・観光')) + ')$"](area.a);\n'
+    find = ''.join(f'  nwr["{k}"~"^({"|".join(v)})$"](area.a);\n' for k, v in tag.items()) + more if kinds else '  nwr["shop"](area.a);\n  nwr["amenity"~"^(' + '|'.join(v for g, k, v in OSM.values() if k == 'amenity' and g not in ('交通', '公共', '遊び・観光')) + ')$"](area.a);\n  nwr["healthcare"="alternative"](area.a);\n'
     return f'[out:json][timeout:90];\narea["name"="{q(pref)}"]["admin_level"="4"]->.p;\nrel["name"{name}]["boundary"="administrative"](area.p);\nmap_to_area->.a;\n(\n{find});\nout center;'
 
 
@@ -1868,6 +1869,55 @@ def around(i, j, v):
     return np.array([sum(D.get((p + a, q + b), 0) for a in (-1, 0, 1) for b in (-1, 0, 1)) for p, q in zip(i, j)], float)
 
 
+def rank_corr(x, y, z=None):
+    """順位どうしの相関（スピアマン）。z があれば、z の影響を引いたあとの相関"""
+    a, b = [pd.Series(np.asarray(v, float)).rank().to_numpy() for v in (x, y)]
+    if z is not None:
+        c = np.c_[np.ones(len(a)), pd.Series(np.asarray(z, float)).rank().to_numpy()]
+        a, b = [v - c @ np.linalg.lstsq(c, v, rcond=None)[0] for v in (a, b)]
+    return float(np.corrcoef(a, b)[0, 1]) if a.std() > 1e-6 and b.std() > 1e-6 else np.nan
+
+
+def page_link(q, stats, kinds, place):
+    """メッシュごとの 統計（人口・従業者数など）と店の数の関係。q: 1メッシュ1行の表"""
+    st.subheader('2つの数の関係')
+    st.caption('「働く人が多い所ほど、マッサージ店も多い？」のような問いを、メッシュごとの数で確かめます。')
+    a, b = st.columns(2)
+    X = a.selectbox('横（くらべる数）', stats, key='ln:x' + '|'.join(stats)[:200])
+    Y = b.selectbox('縦（店の数）', list(kinds), key='ln:y' + '|'.join(kinds)[:200])
+    d = pd.DataFrame({'x': q[X].astype(float), 'y': kinds[Y], 'z': kinds['全部の店'] - kinds[Y] if Y != '全部の店' else 0}).join(place).dropna(subset=['x'])
+    if len(d) < 10 or d['x'].nunique() < 3 or d['y'].nunique() < 2:
+        st.info(f'関係を調べるには、メッシュか店の数が足りません（メッシュ{len(d)}個、店{int(d["y"].sum())}店）。広い範囲のデータを使うか、ほかの業種を選んでください。')
+        return
+    word = lambda v: 'ほとんど関係が見えません' if abs(v) < .2 else f'{"弱い" if abs(v) < .4 else "中くらいの" if abs(v) < .7 else "強い"}関係があります（{X}が多い所ほど、{"多い" if v > 0 else "少ない"}）'
+    rho = rank_corr(d['x'], d['y'])
+    e = 1.96 / max(len(d) - 3, 1) ** .5
+    lo_, hi_ = np.tanh(np.arctanh(np.clip(rho, -.999, .999)) + np.array([-e, e]))
+    t = [f'**{X}と{Y}の数**: {word(rho)}。相関は {rho:.2f}（目安の幅 {lo_:.2f}〜{hi_:.2f}）です。']
+    if lo_ < 0 < hi_ and abs(rho) >= .2:
+        t.append('ただし、メッシュが少なく、たまたまの可能性が残ります。')
+    if Y != '全部の店' and d['z'].nunique() > 2:
+        k = rank_corr(d['x'], d['y'], d['z'])
+        if k == k:
+            t.append(f'**ほかの店の多さをそろえると**: 相関は {k:.2f} です。' + ('関係はほとんど消えます。店が集まる街だから多いだけ、と考えられます。' if abs(k) < .2 <= abs(rho) else '関係はまだ残っています。ただ、にぎやかさを完全にはそろえられないので、決め手にはなりません。' if abs(k) >= .2 and k * rho > 0 else '街のにぎやかさを除いても、はっきりした関係は見えません。' if abs(k) < .2 else 'にぎやかさをそろえると、向きが変わります。くわしく見る必要があります。'))
+    if d['y'].sum() < 30:
+        t.append(f'{Y}は{int(d["y"].sum())}店だけなので、結果は大きくぶれます。')
+    st.info('\n\n'.join(t))
+    d = d.rename(columns={'x': X, 'y': '店の数_'})
+    c = alt.Chart(d.drop(columns='z')).mark_circle(size=60, opacity=.45, color=BLUE).encode(
+        x=alt.X('x_:Q', title=X, scale=alt.Scale(type='sqrt')), y=alt.Y('店の数_:Q', title=f'{Y}の数（1メッシュ）', scale=alt.Scale(type='sqrt'), axis=alt.Axis(tickMinStep=1, format='d')),
+        tooltip=[alt.Tooltip(f'{p}:N') for p in place] + [alt.Tooltip('x_:Q', title=X, format=',.0f'), alt.Tooltip('店の数_:Q', title=Y)]).transform_calculate(x_=f'datum[{json.dumps(X, ensure_ascii=False)}]')
+    chart(c, 340)
+    st.caption('点1つが、メッシュ1つです（周りのメッシュは足していません）。どちらの目もりも、小さい方を広げています。')
+    # 横の数で4つに分ける
+    g = pd.qcut(d[X].rank(method='first'), 4, labels=['少ない', 'やや少ない', 'やや多い', '多い'])
+    v = d.groupby(g, observed=True)
+    out = pd.DataFrame({f'{X}の幅': [f'{short(m)}〜{short(n)}' for m, n in zip(v[X].min(), v[X].max())], 'メッシュ': v.size().to_numpy(), f'{Y}の合計': v['店の数_'].sum().astype(int).to_numpy(), '1メッシュの平均': v['店の数_'].mean().round(2).to_numpy(),
+                        '1店以上ある割合(%)': (v['店の数_'].agg(lambda s: (s > 0).mean()) * 100).round(0).astype(int).to_numpy()}, index=pd.Index(['少ない', 'やや少ない', 'やや多い', '多い'], name=X)).reset_index()
+    show(out, hide_index=True)
+    st.caption('これは場所どうしの関係です。関係があっても、原因とは限りません。たとえばマッサージ店が多くても、「そこで働く人の仕事が大変」とは言えません。')
+
+
 def page_pop(df, la, lo):
     st.caption('今の表の店を数えて、e-Stat のメッシュ統計（人口など）と重ねます。人が多いのに店が少ない場所を探せます。')
     t, level = pop_source(la, lo, 'pop')
@@ -1955,6 +2005,30 @@ def page_pop(df, la, lo):
             rows.append((k, c_, round(c_ / tot * unit, dig), z.median(), z.max(), f'{(z == 0).sum() / max(z.notna().sum(), 1):.0%}'))
         st.write('**種類ごとの率**')
         show(pd.DataFrame(rows, columns=['種類', '店の数', f'全体の率（{uw}あたり）', 'メッシュの真ん中の値', 'メッシュの最大', '率が0のメッシュ']), hide_index=True)
+    st.divider()
+    # 種類ごとの店の数（そのメッシュの中だけ）
+    seen = ok
+    each = {'全部の店': None}
+    if kind:
+        shop = A & ~ks.isin(['駅', 'バス停']).fillna(False).to_numpy(bool)   # 上で種類をしぼっていても、「ほかの店」は全部の店で数える
+        top = ks[shop].value_counts()
+        for k in list(dict.fromkeys([*(use or []), *top.index])):
+            if k in top.index and k:
+                each[k] = shop & (ks == k).fillna(False).to_numpy(bool)
+        seen = shop
+    each['全部の店'] = seen
+    ij = pd.MultiIndex.from_arrays([q['_i'], q['_j']])
+
+    class Count(dict):   # 選ばれた種類だけを数える（種類が多いと時間がかかるため）
+        def __getitem__(self, k):
+            w = each[k]
+            a_, b_ = mesh_index(la[w], lo[w], level)
+            return pd.Series(1, index=pd.MultiIndex.from_arrays([a_, b_])).groupby(level=[0, 1]).sum().reindex(ij).fillna(0).to_numpy(int)
+    order = ([*(use or [])] + ['全部の店'] if kind and use else ['全部の店']) + [k for k in each if k != '全部の店' and k not in (use or [] if kind else [])]
+    sts = [v] + [c for c in num if c != v]
+    more = pd.DataFrame({'_i': i, '_j': j, **{c: t[c].to_numpy() for c in sts}})[i >= 0].drop_duplicates(['_i', '_j']).set_index(['_i', '_j']).reindex(ij).reset_index(drop=True)
+    page_link(more, sts, Count({k: 0 for k in order}), out[[c for c in ('場所', '近い駅', 'メッシュコード') if c in out]].reset_index(drop=True))
+    st.divider()
     st.write('**人が多いのに店が少ない場所**')
     st.caption(f'{V}が真ん中より多いメッシュを、店が0の所、1店あたりが多い所の順に並べています。')
     rank = out[out[V] >= out[V].median()].assign(_k=lambda d: d[f'1店あたりの{v}'].fillna(np.inf)).sort_values(['_k', V], ascending=False).drop(columns='_k')
@@ -2637,6 +2711,69 @@ def page_route(df, la, lo):
 
 
 # ---------- 3. 近くの施設 ----------
+def near_compare(kind, d0, y, x, T, rs, what):
+    """業種ごとに、相手（駅など）までの近さを比べる。その範囲の土地全体とも比べて、かたよりを見る"""
+    import shapely
+    st.subheader('業種ごとの近さの比較')
+    st.caption(f'「{what}の周辺だけにある？」「ほかの店より{what}に近い？」を確かめます。')
+    n = kind.value_counts()
+    # 店を結んだ範囲の中に、等間隔の点を約1万個置いて「土地全体」の代わりにする
+    hull = shapely.convex_hull(shapely.multipoints(np.c_[x, y]))
+    land = np.array([])
+    if hull.geom_type == 'Polygon' and len(y) >= 10:
+        a, b, c, d = hull.bounds
+        k = np.cos(np.radians((b + d) / 2))
+        step = max(((c - a) * k * (d - b) / 20000) ** .5, 1e-6)
+        gx, gy = [v.ravel() for v in np.meshgrid(np.arange(a, c, step / k), np.arange(b, d, step))]
+        w = shapely.contains_xy(hull, gx, gy)
+        if w.sum() >= 100:
+            land = T.query(np.radians(np.c_[gy[w], gx[w]]), k=1)[0][:, 0] * R
+    a, b = st.columns(2)
+    me = a.selectbox('調べる業種', list(n.index), format_func=lambda v: f'{v}（{n[v]:,}）', key=f'nc:me{S.get("load_no", 0)}')
+    lim = b.selectbox('「近く」とみなす距離', rs, format_func=lambda v: f'{v:g}m以内', key='nc:r')
+    A, B = d0[kind == me], d0[kind != me]
+    p, z = (A <= lim).mean(), (land <= lim).mean() if len(land) else np.nan
+    t = [f'{me} {len(A):,}店のうち、{what}から{lim:g}m以内は **{p:.0%}**（{int((A <= lim).sum()):,}店）です。']
+    if p == 1:
+        t.append(f'このデータでは、全部が{what}の近くにあります。')
+    elif p >= .95:
+        t.append(f'ほとんどが{what}の近くですが、離れた店も{int((A > lim).sum())}店あります。')
+    else:
+        t.append(f'{int((A > lim).sum()):,}店は{lim:g}mより遠いので、「{what}の周辺だけ」とは言えません。')
+    if z == z:
+        t.append(f'土地全体では、{lim:g}m以内は{z:.0%}です。' + (f'{me}は、場所をでたらめに選んだときの約{p / z:.1f}倍、{what}の近くにあります。' if z > 0 and p > z * 1.2 and p - 1.96 * (p * (1 - p) / len(A)) ** .5 - .5 / len(A) > z else f'{me}が{what}の近くに集まっているとは言えません。' if z > 0 else ''))
+        if z > .8:
+            t.append('ただし、土地のほとんどが「近く」に入っています。距離を小さくしないと、差が見えません。')
+    if len(B):
+        q = (B <= lim).mean()
+        gap = 1.96 * (p * (1 - p) / len(A) + q * (1 - q) / len(B) + (.25 / len(A) ** 2 + .25 / len(B) ** 2)) ** .5
+        t.append(f'ほかの業種は{q:.0%}です。' + (f'{me}のほうが{what}の近くに{"多い" if p > q else "少ない"}と言えそうです。' if abs(p - q) > gap else '差は小さいか、店の数が足りないので、はっきりした違いとは言えません。'))
+    if len(A) < 20:
+        t.append(f'{me}は{len(A)}店しか無いので、割合は大きくぶれます。')
+    st.info('\n\n'.join(t))
+    # 距離ごとの割合の線
+    show_ = [me] + [v for v in n.index if v != me and n[v] >= 5][:4]
+    end = float(max(np.quantile(d0, .95), max(rs)))
+    g = np.linspace(0, end, 41)
+    L = [(f'{v}', d0[kind == v]) for v in show_] + ([('土地全体', land)] if len(land) else [])
+    c = pd.DataFrame([(k, u, float((np.asarray(v) <= u).mean() * 100)) for k, v in L for u in g], columns=['業種', '距離(m)', '割合(%)'])
+    hexa = lambda q: '#%02x%02x%02x' % tuple(q)
+    names = [k for k, _ in L]
+    cl = [hexa(PAL[i % 8]) for i in range(len(show_))] + ['#888888'] * bool(len(land))
+    base = alt.Chart(c).encode(x=alt.X('距離(m):Q', title=f'{what}までの距離（m）', scale=alt.Scale(domain=[0, end], nice=False)), y=alt.Y('割合(%):Q', title='この距離までに入る割合（%）', scale=alt.Scale(domain=[0, 100])),
+                               color=alt.Color('業種:N', sort=names, scale=alt.Scale(domain=names, range=cl), legend=alt.Legend(orient='bottom', title=None)), tooltip=['業種', alt.Tooltip('距離(m):Q', format=',.0f'), alt.Tooltip('割合(%):Q', format='.0f')])
+    ln = base.transform_filter(alt.datum['業種'] != '土地全体').mark_line(strokeWidth=2) + base.transform_filter(alt.datum['業種'] == me).mark_line(strokeWidth=4)
+    chart(ln + base.transform_filter(alt.datum['業種'] == '土地全体').mark_line(strokeWidth=2, strokeDash=[5, 4]) if len(land) else ln, 340)
+    st.caption(f'線が左上にあるほど、{what}の近くに集まっています。灰色の点線は、店の範囲の土地全体です。')
+    rows = [(v, len(q), round(float(np.median(q))), *[round(float((np.asarray(q) <= u).mean() * 100), 1) for u in rs], round(float(np.max(q)))) for v, q in [(v, d0[kind == v]) for v in n.index] + ([('（土地全体）', land)] if len(land) else [])]
+    t = pd.DataFrame(rows, columns=['業種', '店の数', '距離の真ん中の値(m)', *[f'{u:g}m以内(%)' for u in rs], '一番遠い(m)'])
+    t['店の数'] = t['店の数'].astype('Int64').where(t['業種'] != '（土地全体）')
+    t = t.sort_values('距離の真ん中の値(m)', kind='stable').reset_index(drop=True)
+    show(t, hide_index=True)
+    download(t, 'near_by_kind.csv', '業種ごとの表をCSVで保存')
+    st.caption('店を結んだ範囲で比べるので、集めた範囲が変わると「土地全体」の割合も変わります。範囲の外の駅が相手に入っていないと、端の店は遠めに出ます。')
+
+
 def page_near(df, la, lo):
     st.caption('今の表の1行ごとに、2つ目のデータ（駅・競合店・施設など）までの距離と、近くにある数を計算します。')
     ok = np.isfinite(la) & np.isfinite(lo)
@@ -2659,7 +2796,7 @@ def page_near(df, la, lo):
         d2, a2, o2 = second('near', '施設などのデータ', sample_second)
     num = cols_of(d2)[0]
     name = pick('施設の名前の列', list(d2.columns), ['S12_001', '駅名', '施設名', '店名', '名前', '名', 'name'], key='near:n')
-    rs = numbers(st.text_input('数える範囲（m、カンマ区切り）', '500, 1000'))
+    rs = numbers(st.text_input('数える範囲（m、カンマ区切り）', '300, 500, 1000'))
     v = st.selectbox('範囲内で合計する数値（任意）', ['（なし）'] + [c for c in num if c not in ('緯度', '経度')])
     pre = st.text_input('列名の頭に付ける言葉', '・'.join(to)[:20] if own is not None else '施設').strip()
     q = np.radians(np.c_[la[ok], lo[ok]])
@@ -2691,6 +2828,12 @@ def page_near(df, la, lo):
     st.caption('距離は直線距離です。道のりは、これより長くなります。' + ('' if own is not None else '別のファイルに同じ店が入っていると、自分自身が最寄り（0m）になります。'))
     show(df.iloc[:, :3].join(new)[ok].head(200))
     add_cols(df, new, '近くの施設')
+    ks = df[kc].astype('string').str.strip() if kc else pd.Series('全部の店', index=df.index, dtype='string')
+    use = ok & ks.notna().to_numpy(bool) & ~ks.isin(['', '駅', 'バス停']).fillna(True).to_numpy(bool)   # 駅・バス停は店ではないので比べない
+    if use.sum() >= 5:
+        st.divider()
+        what = pre if own is not None else '駅' if '駅' in ''.join(map(str, d2.columns)) or any(str(c).startswith('S12_') for c in d2) or d2[name].astype(str).str.contains('駅').mean() > .5 else 'バス停' if 'バス停' in ''.join(map(str, d2.columns)) else pre
+        near_compare(ks[use].astype(str).reset_index(drop=True), d0[use].astype(float).reset_index(drop=True), la[use], lo[use], T, rs, what)
 
 
 # ---------- 4. 商圏 ----------
@@ -2910,6 +3053,8 @@ START = '''**この順番で使います**
 | 商店街の店はどれ？ | 商店街・歩行者道路 |
 | どの順番で回ると短い？ | 最短ルート |
 | 駅まで何m？近くに何店？ | 近くの施設 |
+| コンビニは駅の周りだけ？ | 近くの施設（業種ごとの近さの比較） |
+| 働く人が多い所ほど、この店も多い？ | 人口と店（2つの数の関係） |
 | この店の1km以内は？ | 商圏 |
 | 市区町村別に数えたい | 区域ごと |
 | どこに固まっている？ | 密集エリア |
@@ -3509,6 +3654,11 @@ HELP = {
 - **店が0**: 地図では灰色です。表では一番上に出ます
 - **周りの8メッシュも含める**: となりの店にも行けるので、ふつうはこちらを使います
 
+**2つの数の関係**: 「働く人が多い所ほど、マッサージ店も多い？」のような問いを、散布図と相関で確かめます。
+- 働く人の数は、e-Stat の経済センサスのメッシュ統計を「ファイルを選ぶ」で読みます。国勢調査の人口は「住んでいる人」です
+- **ほかの店の多さをそろえると**: 駅前や繁華街は、どの店も多くなります。その分を引いても関係が残るかを見ます
+- 関係があっても、原因とは限りません
+
 **注意**
 - OpenStreetMap は、店の登録もれや、つぶれた店が残っていることがあります。店が0でも、本当に無いとは限りません
 - 人口は住んでいる人の数です。オフィス街や駅前では、昼にいる人の数とは大きくちがいます
@@ -3551,6 +3701,11 @@ HELP = {
 4. 「今の表に列を追加する」を押す
 
 **見方**: 距離は直線です。徒歩は1分80mで考えると、800mで約10分。実際の道は、これより長くなります。
+
+**業種ごとの近さの比較**: 下の方で、「コンビニは駅周辺だけ？」のような問いに答えます。
+- 「調べる業種」と「近くとみなす距離」を選ぶと、文章で結果が出ます
+- **土地全体**との比較: 駅の近くが広い街では、どの店も駅の近くになります。そこで、場所をでたらめに選んだときの割合とくらべます
+- **ほかの業種**との比較: 商店はもともと駅前に多いので、ほかの店より多いかも見ます
 
 **便利な使い方**: 駅・競合店・学校など、種類ごとに「列名の頭に付ける言葉」を変えて、何回もくり返せます。
 ''',
