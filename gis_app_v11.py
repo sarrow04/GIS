@@ -1,5 +1,6 @@
-# GIS（地図）分析アプリ v16（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
+# GIS（地図）分析アプリ v17（Streamlit）　※ファイル名は gis_app_v11.py のまま変えない  2026-12-24
 # 変更履歴
+#   v17: 「地域バブル」を追加。都道府県・市区町村ごとの数値を、丸の大きさで地図に出す（緯度・経度の無い表でもよい）。数値の貼り付けにも対応
 #   v16: 地図で一部の駅名が出なかったのを直した（駅を一番先に置き、重なる名前は位置をずらす。入らない名前は小さく出て、拡大すると大きくなる）
 #   v15: 地図に、駅名・市区町村名・町名を選んで出せるように。メッシュの表に「場所」「近い駅」を付けた
 #   v14: 「人の流れ」「商店街・歩行者道路」を追加。「人口と店」に、種類ごとの率（1万人あたりのコンビニ数など）を追加。
@@ -31,6 +32,7 @@ import zipfile
 from urllib.parse import quote
 
 import base64
+import csv
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1169,71 +1171,77 @@ def with_place(t, y, x):
     return pd.concat([t.iloc[:, :at], pd.DataFrame(new, index=t.index), t.iloc[:, at:]], axis=1) if new else t
 
 
-def name_layers(view, height):
+def name_layers(view, height, own=None):
     """地図に重ねる名前。利用者の多い駅 → 市区町村 → 町の順に置き、重なるときは少しずらす"""
-    if not NAMES:
+    if own is None and not NAMES:
         return []
     ppd = 512 * 2 ** view.zoom / 360   # 経度1度の長さ（画面の点の数）
     k = np.cos(np.radians(view.latitude))
     dx, dy = 650 / ppd, (height / 2 + 150) / ppd * k
     y0, y1, x0, x1 = view.latitude - dy, view.latitude + dy, view.longitude - dx, view.longitude + dx
-    P = []
-    if '市区町村名' in NAMES:
+    P, rad = [], {}
+    if own is not None:   # 地域バブルの名前（文字, 緯度, 経度, 丸の半径）
+        P = [(t, a, b, 3) for t, a, b, _ in own if y0 < a < y1 and x0 < b < x1]
+        rad = {(a, b): z for _, a, b, z in own}
+    if own is None and '市区町村名' in NAMES:
         c = cities()
         c = c[c['y'].between(y0, y1) & c['x'].between(x0, x1)]
         P += [(re.sub('^.+?郡(?=.+[町村]$)', '', n), a, b, 0) for n, a, b in zip(c['city'], c['y'], c['x'])]
-    if '駅名' in NAMES:
+    if own is None and '駅名' in NAMES:
         e = stations()
         if e is not None:
             v = next(c for c in e if str(c).startswith('乗降客数'))
             e = e[e['緯度'].between(y0, y1) & e['経度'].between(x0, x1)].sort_values(v, ascending=False)
             P += [(n, a, b, 1) for n, a, b in zip(eki(e['駅名']), e['緯度'], e['経度'])]
-    if '町名' in NAMES and view.zoom > 9:
+    if own is None and '町名' in NAMES and view.zoom > 9:
         w = near_towns(max(y0, 20), y1, x0, x1)
         if w is not None:
             w = w.assign(town=w['town'].str.replace('[一二三四五六七八九十〇]+丁目$', '', regex=True)).groupby(['city', 'town'], as_index=False)[['y', 'x']].mean()   # 丁目はまとめて1つの名前にする
             w = w[w['y'].between(y0, y1) & w['x'].between(x0, x1)]
             P += [(n, a, b, 2) for n, a, b in zip(w['town'], w['y'], w['x'])]
-    P = [p for j, top in ((1, 300), (0, 200), (2, 300)) for p in [p for p in P if p[3] == j][:top]]   # 駅を一番先に。多すぎると重くなるので、数に上限を付ける
+    P = [p for j, top in ((3, 300), (1, 300), (0, 200), (2, 300)) for p in [p for p in P if p[3] == j][:top]]   # 駅を一番先に。多すぎると重くなるので、数に上限を付ける
     Q = {'少なめ': -.3, 'ふつう': 0, '多め': 1.5}[NAME_N]
     MOVE = {0: [(0, 0), (0, -20), (0, 20), (0, -38), (0, 38)], 2: [(0, 0), (0, -12), (0, 12)]}
     kept, out = [], []   # kept: 置いた名前（経度, 緯度, ずらす量, 半分の幅, 出始める拡大率）
 
     def free(a, b, ox, oy, w, up):
         q = ppd * 2 ** up
-        return not any(z <= up and abs((b - p) * q + ox - ex) < w + g and abs((o - a) * q / k + oy - ey) < 18 for p, o, ex, ey, g, z in kept)
+        return not any(z <= up and abs((b - p) * q + ox - ex) < w + g and abs((o - a) * q + oy - ey) < 18 for p, o, ex, ey, g, z in kept)
 
+    tall = lambda v: float(np.degrees(np.arctanh(np.sin(np.radians(v)))))   # 緯度 → 地図の上での縦の位置
     for n, a, b, kind in P:
-        w = 6.5 * len(n) + 4
-        at = MOVE.get(kind) or [(0, -16), (0, 16), (w + 7, 0), (-w - 7, 0)]
+        my = tall(a)
+        w = sum(3.6 if c.isascii() else 6.5 for c in n) + 4
+        z = rad.get((a, b), 0)
+        at = ([(0, 0), (0, -9), (0, 9)] if z > 13 else [(0, -z - 10), (0, z + 10), (w + z + 2, 0), (-w - z - 2, 0)]) if kind == 3 else MOVE.get(kind) or [(0, -16), (0, 16), (w + 7, 0), (-w - 7, 0)]
         # 今の広さで置けなければ、置ける所まで拡大してみる
         steps = [Q] if NAME_N == '少なめ' else np.arange(Q, max(Q, 17 - view.zoom) + .5, .5)
-        hit = next(((float(up), m) for up in steps for m in at if free(a, b, *m, w, up)), None)
+        hit = next(((float(up), m) for up in steps for m in at if free(my, b, *m, w, up)), None)
         if hit:
             up, (ox, oy) = hit
-            kept.append((b, a, ox, oy, w, up))
-            size = (15, 13, 12)[kind]
+            kept.append((b, my, ox, oy, w, up))
+            size = (15, 13, 12, 13)[kind]
             # 大きさをメートルで決めると、引いたときは小さく、拡大すると大きくなる
             far = max(up, 0) if up > Q else 0
             out.append((n, a, b, kind, [ox, oy], size * 78271.5 * k / 2 ** (view.zoom + far) if far else 1e6))
     L = []
-    for kind, (color, size) in enumerate([([20, 50, 100], 15), ([170, 30, 25], 13), ([60, 70, 80], 12)]):
+    for kind, (color, size) in enumerate([([20, 50, 100], 15), ([170, 30, 25], 13), ([60, 70, 80], 12), ([25, 30, 40], 13)]):
         d = pd.DataFrame([(n, a, b, o, m) for n, a, b, j, o, m in out if j == kind], columns=['t', 'la', 'lo', 'o', 'm'])
         if len(d):
             L.append(pdk.Layer('TextLayer', d, get_position='[lo, la]', get_text='t', get_size='m', size_units=pdk.types.String('meters'), size_max_pixels=size, get_color=color,
-                               background=True, get_background_color=[255, 255, 255, 205], get_pixel_offset='o', character_set=pdk.types.String('auto')))   # auto が無いと、漢字が消える
+                               background=True, get_background_color=[255, 255, 255, 140 if kind == 3 else 205], get_pixel_offset='o', character_set=pdk.types.String('auto')))   # auto が無いと、漢字が消える
     return L
 
 
-def draw(layers, la, lo, height=480):
+def draw(layers, la, lo, height=480, own=None):
     la, lo = np.asarray(la)[np.isfinite(la)], np.asarray(lo)[np.isfinite(lo)]
     a, b, c, d = np.quantile(la, .01), np.quantile(la, .99), np.quantile(lo, .01), np.quantile(lo, .99)
-    span = max((b - a) * 1.3, (d - c), .003)
+    span = max((b - a) * 1.3 * 480 / max(height, 480), (d - c) * (1 if own is None else 1.3), .003)
     view = pdk.ViewState(latitude=float((a + b) / 2), longitude=float((c + d) / 2), zoom=float(np.clip(np.log2(230 / span), 3, 16)))
-    layers = list(layers) + name_layers(view, height)
+    layers = list(layers) + name_layers(view, height, own)
     st.pydeck_chart(pdk.Deck(layers, initial_view_state=view, map_style=map_style(BG), tooltip={'text': '{tip}'}), height=height)
     if BG in GSI:
-        st.caption('背景: [地理院タイル](https://maps.gsi.go.jp/development/ichiran.html)（国土地理院）に、データを重ねて表示' + ('　名前: ' + '、'.join(dict.fromkeys({'駅名': '国土数値情報（駅別乗降客数）'}.get(n, '[Geolonia 住所データ](https://github.com/geolonia/japanese-addresses)（CC BY 4.0）') for n in NAMES)) if NAMES else ''))
+        st.caption('背景: [地理院タイル](https://maps.gsi.go.jp/development/ichiran.html)（国土地理院）に、データを重ねて表示' + ('　名前: ' + '、'.join(dict.fromkeys({'駅名': '国土数値情報（駅別乗降客数）'}.get(n, '[Geolonia 住所データ](https://github.com/geolonia/japanese-addresses)（CC BY 4.0）') for n in (NAMES if own is None else ['市区町村名']))) if NAMES or own is not None else ''))
 
 
 def points(la, lo, color, tip, size=5, radius=None):
@@ -2878,7 +2886,315 @@ TROUBLE = '''**地図が出ない・点がない**
 
 **会社のデータ**: インターネットに公開した版では、選んだファイルが外部のサーバーに送られます。顧客の住所などは入れないでください
 '''
+# ---------- 地域バブル（都道府県・市区町村ごとの数値） ----------
+AREA = {'北海道・東北': range(0, 7), '関東': range(7, 14), '中部': range(14, 23), '近畿（三重を含む）': range(23, 30), '中国・四国': range(30, 39), '九州・沖縄': range(39, 47)}
+ROMAN = 'hokkaido aomori iwate miyagi akita yamagata fukushima ibaraki tochigi gunma saitama chiba tokyo kanagawa niigata toyama ishikawa fukui yamanashi nagano gifu shizuoka aichi mie shiga kyoto osaka hyogo nara wakayama tottori shimane okayama hiroshima yamaguchi tokushima kagawa ehime kochi fukuoka saga nagasaki kumamoto oita miyazaki kagoshima okinawa'.split()
+
+
+def plain(t):
+    """名前の書き方のちがい（全角・空白・頭の番号や郵便番号・ヶとケ）をなくす"""
+    t = re.sub(r'\s', '', unicodedata.normalize('NFKC', str(t))).replace('ヶ', 'ケ')
+    return re.sub(r'^[〒\d\-_:.]+(?=\D)', '', t)
+
+
+def pref_no(t, code=False):
+    """都道府県の番号（0〜46）。「東京都」「東京」「13東京都」「Tokyo」「東京都杉並区…」に対応。分からなければ -1"""
+    if t is None or t != t:
+        return -1
+    if code:   # 都道府県コード（13）や、団体コード（13000、130001）
+        m = re.fullmatch(r'(\d{1,2})(000\d?)?(\.0)?', str(t).strip())
+        return int(m[1]) - 1 if m and 1 <= int(m[1]) <= 47 else -1
+    t = plain(t)
+    for i, p in enumerate(PREF_NAME):
+        if t.startswith(p) or t == (p if i == 0 else p[:-1]):
+            return i
+    e = re.sub(r'(-?(ken|fu|to|do)|prefecture|pref\.?)$', '', t.lower())
+    return next((ROMAN.index(v) for v in (t.lower(), e) if v in ROMAN), -1)
+
+
+def city_book():
+    """市区町村の名前 → (県の番号, 名前, 緯度, 経度)。「横浜市」のような、区に分かれた市の全体も入れる"""
+    if 'city_b' not in S:
+        c = cities()
+        b, whole = {}, {}
+        for p, n, y, x in zip(c['pref'].map(PREF_NAME.index), c['city'], c['y'], c['x']):
+            v = (p, n, y, x)
+            for k in {plain(n), re.sub('^.+?郡(?=.+[町村]$)', '', plain(n))}:
+                b[p, k] = v
+            m = re.fullmatch('(.+?市)(.+区)', n)
+            if m:
+                whole.setdefault((p, m[1]), []).append((y, x))
+        for (p, n), v in whole.items():
+            b.setdefault((p, plain(n)), (p, n, *np.mean(v, 0)))
+        every = {}
+        for (p, k), v in b.items():
+            every.setdefault(k, []).append(v)
+        S.city_b = b, every
+    return S.city_b
+
+
+def city_of(t, p=-1):
+    """市区町村の名前（住所でもよい）→ (県の番号, 名前, 緯度, 経度)。分からない・同じ名前が2つ以上あるときは None"""
+    if t is None or t != t:
+        return None
+    b, every = city_book()
+    t = plain(t)
+    q = next((i for i, n in enumerate(PREF_NAME) if t.startswith(n)), -1)
+    if q >= 0:
+        t, p = t[len(PREF_NAME[q]):], q
+    for n in range(min(len(t), 14), 1, -1):   # 長い名前から順に合わせる（「横浜市」より「横浜市西区」を先に）
+        v = b.get((p, t[:n])) if p >= 0 else (every.get(t[:n], [None]) if len(every.get(t[:n], [None])) == 1 else [None])[0]
+        if v:
+            return v
+    return None
+
+
+def region_cols(df):
+    """都道府県の名前が入っていそうな列と、市区町村の名前が入っていそうな列（合う割合が高い順）"""
+    P, C = [], []
+    for c in df:
+        u = df[c].dropna().unique()[:120]
+        code = bool(re.search('都道府県|県コード|県番号|^pref', str(c), re.I))
+        if not len(u) or is_date_like(df[c]):
+            continue
+        a = np.mean([pref_no(v) >= 0 or (code and pref_no(v, True) >= 0) for v in u])
+        if a > .5:
+            P.append((a + .1 * code, c))
+        if not pt.is_numeric_dtype(df[c]):
+            a = np.mean([city_of(v) is not None or plain(v) in city_book()[1] for v in u])
+            if a > .3:
+                C.append((a, c))
+    return [c for _, c in sorted(P, key=lambda v: -v[0])], [c for _, c in sorted(C, key=lambda v: -v[0])]
+
+
+def to_num(s):
+    """「1,234」「56%」「-」のような文字の数値も、数値にする。数値の列でなければ None"""
+    if pt.is_bool_dtype(s) or pt.is_datetime64_any_dtype(s):
+        return None
+    if pt.is_numeric_dtype(s):
+        return s.astype(float)
+    t = s.dropna().astype(str).map(lambda v: re.sub(r'[,\s%円人件]', '', unicodedata.normalize('NFKC', v)).replace('△', '-').replace('▲', '-'))
+    t = t[~t.isin(['', '-', '−', '…', '...', 'x', 'X', '***'])]
+    v = pd.to_numeric(t, errors='coerce')
+    return v.reindex(s.index).astype(float) if len(t) and v.notna().mean() > .8 else None
+
+
+def paste_table(text):
+    """貼り付けた文字を表にする。区切りはタブ・空白・カンマのどれでもよい。1行目に数値が無ければ、列の名前とみなす"""
+    L = [v.strip() for v in unicodedata.normalize('NFKC', text.replace('\u3000', ' ')).splitlines() if v.strip()] if '\t' not in text else [v.strip('\r\n ') for v in text.splitlines() if v.strip()]
+    isn = lambda v: bool(re.fullmatch(r'[-+△▲]?[\d,]*\.?\d+%?', v.strip()))
+    if any('\t' in v for v in L):
+        T = [v.split('\t') for v in L]
+    elif np.mean([bool(re.search(r'[^\s,]\s+[-+△▲]?\d', v)) for v in L]) > .5:
+        T = [v.split() for v in L]
+    else:
+        T = list(csv.reader(L))
+    T = [[c.strip() for c in v] for v in T]
+    n = max(map(len, T), default=0)
+    if n < 2:
+        raise ValueError('「東京都 120」のように、名前と数値を1行に1つずつ入れてください')
+    T = [v + [''] * (n - len(v)) for v in T]
+    head = T.pop(0) if not any(isn(c) for c in T[0]) else ['地域'] + (['数値'] if n == 2 else [f'数値{i}' for i in range(1, n)])
+    if not T:
+        raise ValueError('数値の行がありません')
+    seen, names = {}, []
+    for i, h in enumerate(head):
+        h = h or f'列{i + 1}'
+        seen[h] = seen.get(h, 0) + 1
+        names.append(h if seen[h] == 1 else f'{h}_{seen[h]}')
+    d = pd.DataFrame(T, columns=names).replace('', None)
+    for c in d:
+        v = to_num(d[c])
+        if v is not None:
+            d[c] = v.astype(int) if v.notna().all() and (v % 1 == 0).all() else v
+    return d
+
+
+def only_region(df):
+    """位置の列が無く、都道府県か市区町村の名前がある表か（あれば、最初から地域バブルを開く）"""
+    if (guess(df, ['緯度', 'latitude', 'lat', 'y'], 20, 47) and guess(df, ['経度', 'longitude', 'lon', 'lng', 'x'], 120, 155)) or any(mesh_level(df[c]) for c in df):
+        return False
+    return any(region_cols(df))
+
+
+def sample_pref():
+    r = np.random.default_rng(5)
+    c = cities().groupby('pref', sort=False).size().reindex(PREF_NAME).to_numpy()
+    n = (r.gamma(3, 6, 47) + c * r.uniform(.3, 1.2, 47)).round().astype(int)
+    n = (n * [{'東京都': 9, '神奈川県': 6, '大阪府': 4, '愛知県': 3, '埼玉県': 2, '千葉県': 2, '兵庫県': 3, '福岡県': 2}.get(p, .7) for p in PREF_NAME]).astype(int)
+    return pd.DataFrame({'都道府県': PREF_NAME, '応募数': (n * r.uniform(8, 20, 47)).round().astype(int), '求人数': n, '前の月との差': r.normal(0, 25, 47).round().astype(int)})
+
+
+def big(v):
+    """丸の横に出す、短い数値（12.3万 など）"""
+    for k, u in ((1e12, '兆'), (1e8, '億'), (1e4, '万')):
+        if abs(v) >= k:
+            return f'{v / k:,.3g}{u}' if abs(v) < 1000 * k else f'{v / k:,.0f}{u}'
+    return f'{v:,.0f}' if v == round(v) else f'{v:,.3g}' if abs(v) < 1000 else f'{v:,.0f}'
+
+
+def by_place(la, lo):
+    """緯度・経度 → 市区町村（県の番号, 名前, 緯度, 経度）。町名のデータを読める広さなら、一番近い町で決める"""
+    c = cities()
+    ok = np.isfinite(la) & np.isfinite(lo) & (la > JP[0]) & (la < JP[1]) & (lo > JP[2]) & (lo < JP[3])
+    out = [None] * len(la)
+    if not ok.any():
+        return out, ''
+    y, x = la[ok], lo[ok]
+    c = c[(c['y1'] > y.min() - .01) & (c['y0'] < y.max() + .01) & (c['x1'] > x.min() - .01) & (c['x0'] < x.max() + .01)]
+    w = near_towns(y.min(), y.max(), x.min(), x.max()) if 0 < len(c) <= 60 else None
+    if w is None:
+        w, how = cities(), '一番近い市区町村の中心で決めた目安です。全国の町で試すと、県は約99%、市区町村は約8割が合いました。範囲をせまくすると（市区町村60個まで）、町名で決めるのでもっと合います。'
+    else:
+        w, how = w.drop(columns=['y', 'x']).merge(c.drop_duplicates('city')[['city', 'pref']], on='city', how='left').assign(y=w['y'].to_numpy(), x=w['x'].to_numpy()), '一番近い町名で決めました（境目では、となりに入ることがあります）。'
+    d, at = tree(w['y'], w['x']).query(np.radians(np.c_[y, x]))
+    b = city_book()[0]
+    p, n = w['pref'].to_numpy()[at[:, 0]], w['city'].to_numpy()[at[:, 0]]
+    for i, a, q, m in zip(np.flatnonzero(ok), p, n, d[:, 0] * R):
+        if m < 40000:
+            out[i] = b.get((PREF_NAME.index(a), plain(q)))
+    return out, how
+
+
+def page_bubble(df, la, lo):
+    pos = (np.isfinite(la) & np.isfinite(lo)).any()
+    P, C = region_cols(df)
+    need(P or C or pos, '都道府県か市区町村の名前の列が見つかりません。「東京都」「東京」「杉並区」のような名前の列がある表を選んでください。「データを選ぶ」の中で、数値を貼り付けることもできます。')
+    city = st.radio('まとめる単位', ['都道府県', '市区町村'], index=0 if P or not C else 1, horizontal=True) == '市区町村'
+    GEO = '（緯度・経度から）'
+    hit = C if city else list(dict.fromkeys(P + C))
+    rest = [c for c in df if c not in hit and not pt.is_numeric_dtype(df[c])]
+    src = st.selectbox('場所の名前の列', hit + ([GEO] if pos else []) + rest, key=f'bub:src{city}{S.get("load_no", 0)}')
+    how, bad = '', []
+    if src == GEO:
+        R_, how = by_place(la, lo)
+    else:
+        u = {v: (pref_no(v) if pref_no(v) >= 0 or not re.search('都道府県|県コード|県番号|^pref', str(src), re.I) else pref_no(v, True)) for v in df[src].dropna().unique()}
+        if city:
+            pc = st.selectbox('都道府県の列', ['（なし）'] + [c for c in P if c != src], index=1 if [c for c in P if c != src] else 0, help='「府中市」のように、同じ名前の市があるときに使います')
+            pn = {v: max(pref_no(v), pref_no(v, True)) for v in df[pc].dropna().unique()} if pc in df else {}
+            memo = {}
+            R_ = []
+            for v, p in zip(df[src], df[pc] if pc in df else [None] * len(df)):
+                if (v, p) not in memo:
+                    memo[v, p] = city_of(v, pn.get(p, -1))
+                R_.append(memo[v, p])
+        else:
+            R_ = [(u.get(v, -1),) if u.get(v, -1) >= 0 else None for v in df[src]]
+            if src in C:   # 「杉並区」だけの列でも、県が1つに決まれば使う
+                m = {v: city_of(v) for v in df[src].dropna().unique() if u.get(v, -1) < 0}
+                R_ = [a or m.get(v) for a, v in zip(R_, df[src])]
+        bad = [str(v) for v in pd.Series([v for v, a in zip(df[src], R_) if a is None], dtype=object).dropna().unique()]
+    cen = cities().groupby('pref')[['y', 'x']].median().reindex(PREF_NAME).to_numpy()
+    t = pd.DataFrame([(a[0], a[1] if city else '') if a else (-1, '') for a in R_], columns=['_p', '_c'], index=df.index)
+    where = {(a[0], a[1]): (a[2], a[3]) for a in R_ if a} if city else {(i, ''): tuple(cen[i]) for i in range(47)}
+    if city and src != GEO:   # 「横浜市」と「横浜市西区」の両方がある表は、市の全体の行を外す（2回数えないため）
+        ward = {(p, m[1]) for p, n in set(zip(t['_p'], t['_c'])) for m in [re.fullmatch('(.+?市)(.+区)', n)] if m}
+        z = pd.Series([k in ward for k in zip(t['_p'], t['_c'])], index=t.index)
+        if z.any():
+            t.loc[z, '_p'] = -1
+            st.caption(f'区ごとの行があるので、市の全体の行は外しました（{"、".join(sorted({n for p, n in ward})[:5])}）。')
+    nums = {}
+    for c in df:
+        if c != src and c not in P and not re.search('^(緯度|経度|lat|lon|lng|latitude|longitude)$|コード|番号', str(c), re.I) and (v := to_num(df[c])) is not None and not is_id_like(df[c]):
+            nums[c] = v
+    dup = t[t['_p'] >= 0].duplicated().any()
+    use = t['_p'] >= 0
+    need(use.any(), f'「{src}」から、場所が分かる行がありません。別の列を選んでください。')
+    yearly = [c for c in df if re.search('年|時点|調査', str(c)) and not re.search('年齢|年収|年間|年商|年代', str(c)) and 2 <= df[c].nunique() <= 100]
+    if dup:
+        sel = [c for c in df if c != src and 2 <= df[c].nunique() <= 100]
+        a, b = st.columns(2)
+        fc = a.selectbox('しぼる列', ['（しぼらない）'] + sel, index=sel.index(yearly[0]) + 1 if yearly else 0, help='年ごとの行がある表は、1つの年にしぼらないと、全部の年を足してしまいます')
+        if fc in df:
+            vs = sorted(df[fc].dropna().unique(), key=lambda v: (isinstance(v, str), v))
+            use &= df[fc] == b.selectbox('値', vs, index=len(vs) - 1, format_func=str)
+    CNT = '行の数（件数）'
+    opts = [c for c in nums if c not in yearly] + [CNT] + [c for c in nums if c in yearly]
+    val = st.selectbox('丸の大きさにする数値', opts, index=opts.index(CNT) if src == GEO else 0)
+    agg = st.radio('同じ場所の行は', ['合計', '平均'], horizontal=True, help='人数や売上は合計、率や単価は平均が向いています') if val != CNT and t[use].duplicated().any() else '合計'
+    cc = st.selectbox('色', ['1色（マイナスはオレンジ）', '丸と同じ数値'] + [c for c in opts if c != val])
+    f = {'合計': lambda g: g.sum(min_count=1), '平均': lambda g: g.mean()}[agg]
+    g = t[use].groupby(['_p', '_c'])
+    col = lambda c: g.size().astype(float) if c == CNT else f(nums[c][use].groupby([t['_p'][use], t['_c'][use]]))
+    d = pd.DataFrame({val: col(val)})
+    if cc in opts:
+        d[cc] = col(cc)
+    d = d.reset_index()
+    d.insert(0, '場所', [PREF_NAME[p] + (n and ' ' + n) for p, n in zip(d['_p'], d['_c'])])
+    here = sorted(d['_p'].unique())
+    zone = st.selectbox('見る範囲', ['全部'] + [k for k, v in AREA.items() if set(v) & set(here)] + ([PREF_NAME[i] for i in here] if city else []), help='関東のように県が混み合う所は、しぼると見やすくなります')
+    if zone != '全部':
+        d = d[d['_p'].isin(AREA[zone] if zone in AREA else [PREF_NAME.index(zone)])]
+    none = d[d[val].isna()]['場所'].tolist()
+    d = d.dropna(subset=[val])
+    need(len(d) and d[val].abs().max() > 0, '丸にできる数値がありません。別の列を選んでください。')
+    d = d.sort_values(val, key=np.abs, ascending=False).reset_index(drop=True)   # 大きい丸を先に描き、小さい丸を上に重ねる
+    a, b = st.columns(2)
+    big_r = a.slider('一番大きい丸', 10, 80, 50 if len(d) <= 15 else 28 if len(d) <= 60 else 22, key=f'bub:r{len(d) <= 15}{len(d) <= 60}')
+    lab = b.selectbox('丸に付ける文字', ['名前と数値', '名前', '数値', 'なし'], index=0 if len(d) <= 15 else 1, key=f'bub:l{len(d) <= 15}', help='重なる文字は小さく出します。地図を拡大すると読めます')
+    top = d[val].abs().max()
+    rad = np.maximum(big_r * np.sqrt(d[val].abs() / top), 2)
+    if cc.startswith('1色'):
+        color, leg = [PAL[0] if v >= 0 else PAL[1] for v in d[val]], [(PAL[0], 'プラス'), (PAL[1], 'マイナス')] if (d[val] < 0).any() else []
+    else:
+        color, leg = colors_for(d[val if cc.startswith('丸') else cc])
+    yx = np.array([where[k] for k in zip(d['_p'], d['_c'])])
+    out = d.drop(columns=['_p', '_c'])
+    unit = '' if val == CNT or not t[use].duplicated().any() else f'（{agg}）'
+    out = out.rename(columns={val: val + unit})
+    name = out.columns[1]
+    if (val == CNT or agg == '合計') and (d[val] >= 0).all():
+        out['割合(%)'] = (d[val] / d[val].sum() * 100).round(1)
+    m = pd.DataFrame({'la': yx[:, 0], 'lo': yx[:, 1], 'r': rad, 'c': [list(v) for v in color], 'tip': tips(out, list(out.columns))})
+    short_ = [n if city else (PREF_NAME[p] if p == 0 else PREF_NAME[p][:-1]) for p, n in zip(d['_p'], d['_c'])]
+    short_ = [re.sub('^.+?郡(?=.+[町村]$)', '', n) for n in short_]
+    text = {'名前と数値': [f'{n} {big(v)}' for n, v in zip(short_, d[val])], '名前': short_, '数値': [big(v) for v in d[val]]}.get(lab, [])
+    draw([pdk.Layer('ScatterplotLayer', m, get_position='[lo, la]', get_radius='r', radius_units="'pixels'", get_fill_color='c', opacity=.55, pickable=True, stroked=True, get_line_color=[255, 255, 255], line_width_min_pixels=1)],
+         yx[:, 0], yx[:, 1], 560, own=list(zip(text, m['la'], m['lo'], rad)))
+    ball = lambda k, v: f'<span style="display:inline-flex;align-items:center;gap:6px;margin-right:16px"><span style="display:inline-block;width:{k}px;height:{k}px;border-radius:50%;background:rgba(47,111,181,.55)"></span>{html.escape(big(v))}</span>'
+    st.markdown(f'<div style="font-size:14px">丸の広さが数値の大きさ: {html.escape(name)}<br>{ball(2 * big_r, top)}{ball(big_r, top / 4)}</div>', unsafe_allow_html=True)
+    legend(leg, '' if cc.startswith('1色') else name if cc.startswith('丸') else cc)
+    if how:
+        st.caption(how)
+    st.caption(f'丸の位置は、{"市区町村" if city else "都道府県"}のだいたいの真ん中です。県庁や役所の場所ではありません。')
+    if bad:
+        st.caption(f'場所が分からず、使っていない名前: {"、".join(bad[:8])}{f" など{len(bad)}個" if len(bad) > 8 else ""}')
+    if none:
+        st.caption(f'数値が空の所: {"、".join(none[:10])}{f" など{len(none)}か所" if len(none) > 10 else ""}')
+    lack = [p for i, p in enumerate(PREF_NAME) if i not in here]
+    if not city and zone == '全部' and 0 < len(lack) <= 20:
+        st.caption(f'表に無い県: {"、".join(lack)}')
+    st.subheader('多い順')
+    rank = out.sort_values(name, ascending=False).reset_index(drop=True)
+    rank.insert(0, '順位', rank[name].rank(ascending=False, method='min').astype(int))
+    show(rank, hide_index=True)
+    download(rank, 'area_bubble.csv')
+
+
 HELP = {
+'地域バブル': '''
+**できること**: 都道府県や市区町村ごとの数値を、丸の大きさで地図に出します。緯度・経度の無い表でも使えます。
+
+**使える表**
+- 「東京都」「東京」「13 東京都」「Tokyo」のような県の名前と、数値の列がある表
+- 市区町村の名前や、住所の列がある表
+- 緯度・経度がある店などの表（県や市ごとの件数や合計を出します）
+- 「データを選ぶ」の中の「数値を貼り付ける」に、「東京都 120」のように1行ずつ入れたもの
+
+**手順**
+1. 「まとめる単位」で、都道府県か市区町村を選ぶ
+2. 「丸の大きさにする数値」を選ぶ
+3. 色で別の数値も見たいときは「色」で列を選ぶ（例: 大きさ＝応募数、色＝求人数）
+4. 「丸に付ける文字」で、名前や数値を出す（丸を押すと、いつでも数値が見られます）
+5. 県が混み合う所は、「見る範囲」で関東などにしぼるか、地図を拡大する
+
+**注意**
+- 年ごとの行がある表は「しぼる列」で1つの年を選びます。しぼらないと、全部の年を足します
+- 率や平均の列は、「同じ場所の行は」を「平均」にします（件数の重みは付けません）
+- 人口の多い県は、たいていの数値が大きくなります。比べるときは、人口あたりの数値も見ます
+- 「合計」「全国」の行は、自動で外れます
+''',
 'データの中身': '''
 **できること**: 読み込んだ表を、検索したりしぼり込んだりして確かめます。位置が読めないデータでも使えます。
 
@@ -3325,7 +3641,7 @@ CITY_Z = (
 # ---------- 画面 ----------
 TYPES = ['csv', 'txt', 'xlsx', 'geojson', 'json', 'zip', 'gpkg']
 MAP = '🗺️ 地図'
-PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense}
+PAGES = {'📋 データの中身': page_data, '🏠 住所から位置': page_geo, '🗺️ 地図': page_map, '🔲 メッシュ集計': page_mesh, '👥 人口と店': page_pop, '🌊 人の流れ': page_flow, '🛍️ 商店街・歩行者道路': page_street, '📍 近くの施設': page_near, '🚶 最短ルート': page_route, '⭕ 商圏': page_area, '🏙️ 区域ごと': page_poly, '🔥 密集エリア': page_dense, '🔵 地域バブル': page_bubble}
 title_bar()
 with st.expander('データを選ぶ', expanded='df' not in S):
     fs = st.file_uploader('いくつでも選べます。CSV・Excel・GeoJSON（OpenStreetMap など）・シェープファイル（zip）・e-Stat のメッシュ統計', type=TYPES, accept_multiple_files=True, key='main_up')
@@ -3348,6 +3664,8 @@ with st.expander('データを選ぶ', expanded='df' not in S):
                 g = None   # 区域の形は、1つだけ選んだときに使う
             load(t, ' ＋ '.join(n for n, _ in got) if len(got) <= 3 else f'{got[0][0]} など{len(got)}ファイル')
             S.poly, S.file_id, S.msg = g, fid, note
+            if only_region(S.df):
+                S.page = '🔵 地域バブル'
             st.rerun()
         except Exception as e:
             st.error(f'読み込めませんでした: {e}')
@@ -3359,12 +3677,28 @@ with st.expander('データを選ぶ', expanded='df' not in S):
         load(sample_addr(), 'サンプル（住所の表）')
         S.poly, S.page = None, '🏠 住所から位置'
         st.rerun()
+    if st.button('都道府県のサンプルで試す'):
+        load(sample_pref(), 'サンプル（架空の都道府県データ）')
+        S.poly, S.page = None, '🔵 地域バブル'
+        st.rerun()
+    with st.form('paste', border=False):
+        text = st.text_area('数値を貼り付ける', placeholder='東京都 120\n大阪府 85\n福岡県 60', help='Excel やスプレッドシートからのコピーも、そのまま貼れます')
+        if st.form_submit_button('貼り付けた数値を使う') and text.strip():
+            try:
+                d = paste_table(text)
+                load(d, '貼り付けた数値')
+                S.poly = None
+                if only_region(d):
+                    S.page = '🔵 地域バブル'
+                st.rerun()
+            except Exception as e:
+                st.error(f'読み込めませんでした: {e}')
 with st.expander('店のデータをダウンロードする（OpenStreetMap）'):
     osm_guide()
 with st.expander('駅・バス停をボタンで読み込む'):
     preset_box()
 if 'df' not in S:
-    st.info('緯度・経度、住所、メッシュコードのどれかの列があるデータを選ぶか、サンプルデータで試してください。')
+    st.info('緯度・経度、住所、都道府県名、メッシュコードのどれかの列があるデータを選ぶか、サンプルデータで試してください。')
     st.stop()
 st.caption(f'{S.name}　{len(S.df):,}行 × {S.df.shape[1]}列')
 with st.expander('位置に使う列'):
@@ -3386,7 +3720,7 @@ page = st.pills('処理', list(PAGES), default=None if 'page' in S else MAP, key
 S.last_page = page
 st.divider()
 # データの中身だけは、位置が読めなくても見られるようにする
-need(PAGES[page] in (page_data, page_geo) or (np.isfinite(LA) & np.isfinite(LO)).any(), '位置が読める行がありません。「データの中身」で列を確かめて、「位置に使う列」を選び直してください。住所の列があるときは、「住所から位置」で緯度・経度を付けられます。')
+need(PAGES[page] in (page_data, page_geo, page_bubble) or (np.isfinite(LA) & np.isfinite(LO)).any(), '位置が読める行がありません。「データの中身」で列を確かめて、「位置に使う列」を選び直してください。住所の列があるときは、「住所から位置」で緯度・経度を付けられます。')
 PAGES[page](S.df, LA, LO)
 st.divider()
 download(S.df, 'gis_data.csv', '今の表をCSVで保存')
